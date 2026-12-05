@@ -152,22 +152,7 @@ export default function (pi: ExtensionAPI): void {
 		}
 	};
 
-	// The mock payer exercises the buyer loop end to end against a mock proxy
-	// with no Lightning at all; the real payer settles through walletdk.
 	const mockMode = process.env.PI402_MOCK_PAYER === "1";
-	const payer = mockMode
-		? new MockInvoicePayer()
-		: new WalletInvoicePayer(wallet, async ({ amountPaidSat }) => {
-				await showBalance(amountPaidSat);
-
-				// A payment bought a new bundle for the model in use. This
-				// runs detached: the rate fetch must never hold up the
-				// paid retry.
-				const model = currentModel;
-				if (tracker && model) {
-					void tracker.start(model).then(refreshBundle, () => {});
-				}
-			});
 
 	// Durable state: paid tokens and the receipt ledger live under the data
 	// dir, so a paid bundle survives a restart instead of being re-purchased
@@ -194,6 +179,26 @@ export default function (pi: ExtensionAPI): void {
 	// The daily cap is seeded from the ledger, so a restart mid-day cannot
 	// reset the day's spend to zero.
 	const policy = buildBudgetPolicy(pi, receiptLog);
+
+	// The mock payer exercises the buyer loop end to end against a mock proxy
+	// with no Lightning at all; the real payer settles through walletdk.
+	const payer = mockMode
+		? new MockInvoicePayer()
+		: new WalletInvoicePayer(
+				wallet,
+				async ({ amountPaidSat }) => {
+					await showBalance(amountPaidSat);
+
+					// A payment bought a new bundle for the model in use. This
+					// runs detached: the rate fetch must never hold up the
+					// paid retry.
+					const model = currentModel;
+					if (tracker && model) {
+						void tracker.start(model).then(refreshBundle, () => {});
+					}
+				},
+				policy,
+			);
 
 	// Bootstrap the wallet once per session. In mock mode there is no wallet
 	// to load, so the session starts without touching the WASM at all.

@@ -41,8 +41,12 @@ model provider backed by an embedded Wavelength wallet.
   touch either file.
 - The budget policy runs before any wallet action, and the wallet re-asserts the
   per-request ceiling on the *quoted total outflow* (invoice principal plus swap
-  fee) after `prepareSend`, before dispatching `send`/`sendPrepared`. It also
-  refuses an outflow above the confirmed balance (`assertCanAfford`).
+  fee) after `prepareSend`, before dispatching `send`/`sendPrepared`. The daily
+  cap is checked on that total too (`assertQuotedOutflow`). A quote without a
+  fee (`total_outflow_known: false`) is prepared again with `max_fee_sat` set to
+  the room left under the ceiling, and the limits use that bound. A stated zero
+  total is a real zero (credit covers the invoice). The wallet also refuses an
+  outflow above the confirmed balance (`assertCanAfford`).
 
 ## Status / TODO
 

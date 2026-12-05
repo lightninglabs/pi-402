@@ -911,3 +911,179 @@ test("stop gives up on a wedged runtime instead of hanging the exit", async () =
 		bridge.restore();
 	}
 });
+
+// wasmPayStub answers prepareSend with the given quotes in turn, a balance, a
+// settle stream that yields the preimage at once, and sendPrepared. It records
+// every call with its arguments.
+function wasmPayStub(quotes: Record<string, unknown>[], balance: Record<string, unknown> = { ConfirmedSat: 10_000 }) {
+	const calls: { method: string; args: Record<string, any> }[] = [];
+	let quote = 0;
+	const call = async (method: string, args: Record<string, any> = {}) => {
+		calls.push({ method, args });
+		switch (method) {
+			case "prepareSend":
+				return quotes[quote++];
+			case "balance":
+				return balance;
+			case "subscribe":
+				return {
+					next: async () => ({ Status: "succeeded", Progress: { PaymentHash: "h", Preimage: "cc".repeat(32) } }),
+					close: () => {},
+				};
+			case "sendPrepared":
+				return {};
+			default:
+				throw new Error(`unexpected call to ${method}`);
+		}
+	};
+	return { call, calls };
+}
+
+// A swap server that predates the quote RPC leaves the fee unknown until the
+// send starts. The send is prepared again with max_fee_sat set to what the
+// invoice leaves under the ceiling, and the limits use that bound
+// (lightninglabs/pi-402#49, item 2).
+test("payInvoice bounds an unquoted fee by the room left under the ceiling", async () => {
+	await withEnv("PI402_MAX_SAT_PER_REQUEST", "1000", async () => {
+		const unquoted = { PaymentHash: "h", AmountSat: 900, ExpectedTotalOutflowSat: 900, TotalOutflowKnown: false };
+		const stub = wasmPayStub([
+			{ ...unquoted, SendIntentID: "first" },
+			{ ...unquoted, SendIntentID: "bounded" },
+		]);
+		const wallet = new WalletService();
+		(wallet as any).call = stub.call;
+
+		const checked: number[] = [];
+		const result = await wallet.payInvoice("lnbc9u1fake", 900, (outflowSat) => {
+			checked.push(outflowSat);
+		});
+
+		const prepares = stub.calls.filter((c) => c.method === "prepareSend");
+		assert.equal(prepares.length, 2);
+		assert.equal(prepares[0].args.MaxFeeSat, undefined);
+		assert.equal(prepares[1].args.MaxFeeSat, 100);
+		assert.deepEqual(
+			stub.calls.filter((c) => c.method === "sendPrepared").map((c) => c.args.SendIntentID),
+			["bounded"],
+		);
+		assert.deepEqual(checked, [1000]);
+		assert.equal(result.amountPaidSat, 1000);
+	});
+});
+
+test("payInvoice refuses an unquoted fee when the invoice leaves no room under the ceiling", async () => {
+	await withEnv("PI402_MAX_SAT_PER_REQUEST", "1000", async () => {
+		const stub = wasmPayStub([
+			{
+				SendIntentID: "i",
+				PaymentHash: "h",
+				AmountSat: 1000,
+				ExpectedTotalOutflowSat: 1000,
+				TotalOutflowKnown: false,
+			},
+		]);
+		const wallet = new WalletService();
+		(wallet as any).call = stub.call;
+
+		await assert.rejects(() => wallet.payInvoice("lnbc10u1fake", 1000), /did not quote its fee/);
+		assert.deepEqual(
+			stub.calls.map((c) => c.method),
+			["prepareSend"],
+		);
+	});
+});
+
+test("payInvoice sends max_fee_sat to the gateway when the fee is unquoted", async () => {
+	const bodies: Record<string, any>[] = [];
+	const original = globalThis.fetch;
+	globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+		const path = new URL(String(url)).pathname;
+		if (path === "/v1/wallet/prepare-send") {
+			const body = JSON.parse(String(init?.body));
+			bodies.push(body);
+			const known = body.max_fee_sat !== undefined;
+			return new Response(
+				JSON.stringify({
+					send_intent_id: known ? "bounded" : "first",
+					payment_hash: "h",
+					amount_sat: "800",
+					expected_total_outflow_sat: known ? "805" : "800",
+					total_outflow_known: known,
+				}),
+				{ status: 200 },
+			);
+		}
+		if (path === "/v1/wallet/balance") {
+			return new Response(JSON.stringify({ confirmed_sat: "0" }), { status: 200 });
+		}
+		throw new Error(`unexpected call to ${path}`);
+	}) as typeof fetch;
+
+	try {
+		await withEnv("PI402_MAX_SAT_PER_REQUEST", "1000", async () => {
+			const wallet = new WalletService();
+			(wallet as any).gateway = "http://localhost:10041";
+			// The bounded quote comes back complete at 805 sat; the empty
+			// wallet then stops the payment before dispatch.
+			await assert.rejects(() => wallet.payInvoice("lnbc8u1fake", 800), /this payment needs 805 sat/);
+		});
+	} finally {
+		globalThis.fetch = original;
+	}
+	assert.equal(bodies.length, 2);
+	assert.equal(bodies[0].max_fee_sat, undefined);
+	assert.equal(bodies[1].max_fee_sat, 200);
+});
+
+// When credit already held by the swap server covers the invoice, the quote
+// states a total of zero and nothing leaves the wallet. That zero is a real
+// total, so the payment goes ahead with an empty wallet and records 0 sat
+// paid (lightninglabs/pi-402#49, item 5).
+test("payInvoice takes a known zero total at its word", async () => {
+	await withEnv("PI402_MAX_SAT_PER_REQUEST", "1000", async () => {
+		const stub = wasmPayStub(
+			[{ SendIntentID: "i", PaymentHash: "h", AmountSat: 100, ExpectedTotalOutflowSat: 0, TotalOutflowKnown: true }],
+			{ ConfirmedSat: 0 },
+		);
+		const wallet = new WalletService();
+		(wallet as any).call = stub.call;
+
+		const result = await wallet.payInvoice("lnbc1u1fake", 100);
+		assert.equal(result.amountPaidSat, 0);
+		assert.ok(stub.calls.some((c) => c.method === "sendPrepared"));
+	});
+});
+
+test("payInvoice still refuses a zero total the backend did not state", async () => {
+	await withEnv("PI402_MAX_SAT_PER_REQUEST", "1000", async () => {
+		const stub = wasmPayStub([{ SendIntentID: "i", PaymentHash: "h" }]);
+		const wallet = new WalletService();
+		(wallet as any).call = stub.call;
+
+		await assert.rejects(() => wallet.payInvoice("lnbc1u1fake", 100), /unusable quote/);
+	});
+});
+
+// The daily cap sees the quoted total before anything is dispatched, and a
+// refusal there stops the payment (lightninglabs/pi-402#49, item 3).
+test("payInvoice stops when the outflow check refuses the quoted total", async () => {
+	await withEnv("PI402_MAX_SAT_PER_REQUEST", "1000", async () => {
+		const stub = wasmPayStub([
+			{ SendIntentID: "i", PaymentHash: "h", AmountSat: 100, ExpectedTotalOutflowSat: 110, TotalOutflowKnown: true },
+		]);
+		const wallet = new WalletService();
+		(wallet as any).call = stub.call;
+
+		await assert.rejects(
+			() =>
+				wallet.payInvoice("lnbc1u1fake", 100, (outflowSat) => {
+					throw new Error(`daily cap refused ${outflowSat}`);
+				}),
+			/daily cap refused 110/,
+		);
+		assert.deepEqual(
+			stub.calls.map((c) => c.method),
+			["prepareSend"],
+		);
+	});
+});

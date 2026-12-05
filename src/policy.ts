@@ -152,7 +152,17 @@ export interface SpentTodaySource {
 // With a spentToday source, the ledger is read fresh on every assertion and
 // combined with the in-memory counter, so neither a restart nor a concurrent
 // session can reset the day's spend to zero.
-export function buildBudgetPolicy(_pi: ExtensionAPI, spentTodaySource?: SpentTodaySource): BuyerPolicy {
+// BudgetPolicy is the buyer policy plus the second daily-cap check the wallet
+// makes once it has quoted a payment.
+export interface BudgetPolicy extends BuyerPolicy {
+	// assertQuotedOutflow holds the daily cap to a payment's quoted total
+	// outflow, fees included. assertAllowed counted the challenge's stated
+	// amount just before; a quote above it is checked again on the full
+	// total, and the difference is counted.
+	assertQuotedOutflow(statedSat: number, outflowSat: number): void;
+}
+
+export function buildBudgetPolicy(_pi: ExtensionAPI, spentTodaySource?: SpentTodaySource): BudgetPolicy {
 	const perRequestCap = maxSatPerRequest();
 	const dailyCapSat = readSatCeiling("PI402_DAILY_CAP_SAT", DEFAULT_DAILY_CAP_SAT);
 
@@ -217,6 +227,31 @@ export function buildBudgetPolicy(_pi: ExtensionAPI, spentTodaySource?: SpentTod
 			// spend cap; a clean rollback needs a hook the library does not offer.
 			spentToday = effectiveSpent + ctx.amountSat;
 		},
+
+		// assertQuotedOutflow runs after the wallet's quote, before dispatch.
+		// The buyer loop always calls assertAllowed with the stated amount
+		// right before it pays, so the counter already holds that amount;
+		// what was counted before this payment is the counter less it. A
+		// concurrent assertion in between only raises the counter, which
+		// errs conservative. Synchronous, like the tail of assertAllowed.
+		assertQuotedOutflow(statedSat: number, outflowSat: number): void {
+			let countedBefore: number;
+			const day = utcDayKey(new Date());
+			if (day !== currentDay) {
+				// The stated amount was counted against the day that
+				// just ended; count the whole payment against this one.
+				currentDay = day;
+				spentToday = 0;
+				countedBefore = 0;
+			} else {
+				countedBefore = Math.max(0, spentToday - statedSat);
+			}
+
+			if (countedBefore + outflowSat > dailyCapSat) {
+				throw new Error(dailyLimitMessage(outflowSat, countedBefore, dailyCapSat));
+			}
+			spentToday = Math.max(spentToday, countedBefore + outflowSat);
+		},
 	};
 }
 
@@ -237,6 +272,20 @@ export function perPaymentLimitMessage(
 	return (
 		`${OUT_OF_BUDGET} ${payment} is ${formatSat(amountSat)} sat, over the ${formatSat(capSat)} sat ` +
 		`per-payment limit (${envName}). Raise it and restart Pi to allow it.`
+	);
+}
+
+// unknownFeeLimitMessage explains an invoice that leaves no room under the
+// per-payment limit for a swap fee the swap server would not quote.
+export function unknownFeeLimitMessage(
+	amountSat: number,
+	capSat: number,
+	envName = "PI402_MAX_SAT_PER_REQUEST",
+): string {
+	return (
+		`${OUT_OF_BUDGET} this payment is ${formatSat(amountSat)} sat before fees, and the swap server did not ` +
+		`quote its fee, so the ${formatSat(capSat)} sat per-payment limit (${envName}) leaves nothing to pay one. ` +
+		`Raise it and restart Pi to allow it.`
 	);
 }
 

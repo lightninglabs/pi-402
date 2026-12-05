@@ -2,7 +2,7 @@ import nodeFs, { existsSync, mkdirSync, readFileSync, writeFileSync } from "node
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { formatSat } from "./format.ts";
-import { maxSatPerRequest, maxSatPerSend, perPaymentLimitMessage } from "./policy.ts";
+import { maxSatPerRequest, maxSatPerSend, perPaymentLimitMessage, unknownFeeLimitMessage } from "./policy.ts";
 import { dataDir } from "./store.ts";
 
 // WalletService runs against one of two wavewalletdk backends:
@@ -74,6 +74,10 @@ export interface PayResult {
 	preimageHex: string;
 	amountPaidSat: number;
 }
+
+// OutflowCheck is told the quoted total outflow of a payment before it is
+// dispatched, and refuses it by throwing.
+export type OutflowCheck = (outflowSat: number) => void | Promise<void>;
 
 // WalletStatus is what /wallet shows. arrivingSat counts on-chain deposits
 // only, since the daemon fills pending_in from boarding outputs.
@@ -334,8 +338,12 @@ export class WalletService {
 	// amountSat, but only the quote reveals the invoice's real encoded amount
 	// plus the swap fee the wallet will actually pay. We refuse before
 	// dispatching send if that total exceeds the per-request ceiling.
-	async payInvoice(invoice: string, _amountSat: number): Promise<PayResult> {
-		return this.payWithCeiling(invoice, maxSatPerRequest(), "PI402_MAX_SAT_PER_REQUEST");
+	//
+	// checkOutflow, when given, is called with the quoted total before the
+	// payment is dispatched, so the daily cap is held to the same total; it
+	// refuses by throwing.
+	async payInvoice(invoice: string, _amountSat: number, checkOutflow?: OutflowCheck): Promise<PayResult> {
+		return this.payWithCeiling(invoice, maxSatPerRequest(), "PI402_MAX_SAT_PER_REQUEST", undefined, checkOutflow);
 	}
 
 	// sendInvoice pays a BOLT11 invoice on a person's behalf, for the /send
@@ -355,15 +363,21 @@ export class WalletService {
 		ceiling: number,
 		ceilingEnv: string,
 		confirm?: (outflowSat: number) => Promise<boolean>,
+		checkOutflow?: OutflowCheck,
 	): Promise<PayResult> {
 		if (this.gateway) {
-			const quote = await this.rest("/v1/wallet/prepare-send", {
-				invoice,
-				max_credit_sat: ceiling,
-				max_credit_topup_sat: ceiling,
-			});
-			const outflow = quotedOutflowSat(quote);
-			assertWithinCeiling(outflow, ceiling, ceilingEnv);
+			const { quote, outflow } = await boundedQuote(
+				(maxFeeSat) =>
+					this.rest("/v1/wallet/prepare-send", {
+						invoice,
+						max_credit_sat: ceiling,
+						max_credit_topup_sat: ceiling,
+						...(maxFeeSat === undefined ? {} : { max_fee_sat: maxFeeSat }),
+					}),
+				ceiling,
+				ceilingEnv,
+			);
+			await checkOutflow?.(outflow);
 			assertCanAfford(fundsFrom(await this.rest("/v1/wallet/balance", {})), outflow);
 			if (confirm && !(await confirm(outflow))) {
 				throw new SendDeclinedError();
@@ -388,13 +402,18 @@ export class WalletService {
 		}
 
 		const call = this.requireCall();
-		const quote = await call("prepareSend", {
-			Invoice: invoice,
-			MaxCreditSat: ceiling,
-			MaxCreditTopupSat: ceiling,
-		});
-		const outflow = quotedOutflowSat(quote);
-		assertWithinCeiling(outflow, ceiling, ceilingEnv);
+		const { quote, outflow } = await boundedQuote(
+			(maxFeeSat) =>
+				call("prepareSend", {
+					Invoice: invoice,
+					MaxCreditSat: ceiling,
+					MaxCreditTopupSat: ceiling,
+					...(maxFeeSat === undefined ? {} : { MaxFeeSat: maxFeeSat }),
+				}),
+			ceiling,
+			ceilingEnv,
+		);
+		await checkOutflow?.(outflow);
 		assertCanAfford(fundsFrom(await call("balance")), outflow);
 		if (confirm && !(await confirm(outflow))) {
 			throw new SendDeclinedError();
@@ -884,37 +903,101 @@ function resolveWalletPassword(): string {
 	return password;
 }
 
-// quotedOutflowSat extracts the total sats the wallet will actually pay from a
+// QuotedOutflow is what a prepare-send quote says will leave the wallet.
+interface QuotedOutflow {
+	sat: number;
+	// feeUnknown marks a quote of the invoice alone. The swap server gave no
+	// fee quote (it predates the quote RPC), so the wallet finds the fee only
+	// when the send starts.
+	feeUnknown: boolean;
+	// exact marks a total the backend stated as complete, so a zero is a real
+	// zero: credit the swap server already holds covers the invoice, and
+	// nothing leaves the wallet.
+	exact: boolean;
+}
+
+// quotedOutflow extracts the total sats the wallet will actually pay from a
 // prepare-send quote: the invoice principal plus any swap fee. The sidecar
 // gateway marshals proto JSON as snake_case; the WASM bridge marshals Go structs
-// as PascalCase. We accept either casing and prefer an explicit total-outflow
-// field when the backend provides one, falling back to principal plus fee.
-function quotedOutflowSat(quote: any): number {
-	const pick = (...keys: string[]): number => {
+// as PascalCase. We accept either casing. A backend that reports
+// total_outflow_known is taken at its word; for one that does not, we prefer
+// an explicit total-outflow field and fall back to principal plus fee.
+function quotedOutflow(quote: any): QuotedOutflow {
+	const pick = (...keys: string[]): number | undefined => {
 		for (const key of keys) {
-			const value = Number(quote?.[key]);
+			const raw = quote?.[key];
+			if (raw === undefined || raw === null || raw === "") {
+				continue;
+			}
+			const value = Number(raw);
 			if (Number.isFinite(value)) {
 				return value;
 			}
 		}
-		return 0;
+		return undefined;
 	};
 
+	const totalKnown = quote?.total_outflow_known ?? quote?.TotalOutflowKnown;
 	const total = pick("expected_total_outflow_sat", "ExpectedTotalOutflowSat", "total_outflow_sat", "TotalOutflowSat");
-	if (total > 0) {
-		return total;
+	const principal = pick("amount_sat", "AmountSat");
+
+	if (totalKnown === true && total !== undefined) {
+		return { sat: total, feeUnknown: false, exact: true };
+	}
+	if (totalKnown === false) {
+		return { sat: principal ?? total ?? 0, feeUnknown: true, exact: false };
 	}
 
-	const principal = pick("amount_sat", "AmountSat");
-	const fee = pick("fee_sat", "FeeSat", "swap_fee_sat", "SwapFeeSat", "total_fee_sat", "TotalFeeSat");
-	return principal + fee;
+	if (total !== undefined && total > 0) {
+		return { sat: total, feeUnknown: false, exact: false };
+	}
+	const fee = pick("fee_sat", "FeeSat", "swap_fee_sat", "SwapFeeSat", "total_fee_sat", "TotalFeeSat") ?? 0;
+	return { sat: (principal ?? 0) + fee, feeUnknown: false, exact: false };
+}
+
+// boundedQuote prepares a send and returns its quote with the total outflow
+// the limits are checked on. When the swap server gives no fee quote, the fee
+// would be found only at dispatch and could take the total past the ceiling.
+// The send is then prepared again with max_fee_sat set to what the invoice
+// leaves under the ceiling; the swap refuses a higher fee before funding, so
+// that bound is the most the payment can cost, and the limits use it.
+async function boundedQuote(
+	prepare: (maxFeeSat?: number) => Promise<any>,
+	ceilingSat: number,
+	envName: string,
+): Promise<{ quote: any; outflow: number }> {
+	const quote = await prepare();
+	const first = quotedOutflow(quote);
+	assertWithinCeiling(first.sat, ceilingSat, envName, first.exact);
+	if (!first.feeUnknown) {
+		return { quote, outflow: first.sat };
+	}
+
+	// A zero max_fee_sat means the daemon's default cap, not zero, so at
+	// least one sat of room is needed to bound the fee.
+	const feeRoomSat = ceilingSat - first.sat;
+	if (feeRoomSat < 1) {
+		throw new Error(unknownFeeLimitMessage(first.sat, ceilingSat, envName));
+	}
+
+	const bounded = await prepare(feeRoomSat);
+	const second = quotedOutflow(bounded);
+	assertWithinCeiling(second.sat, ceilingSat, envName, second.exact);
+	if (!second.feeUnknown) {
+		return { quote: bounded, outflow: second.sat };
+	}
+	if (second.sat !== first.sat) {
+		throw new Error(`prepare-send quoted ${second.sat} sat for an invoice it first quoted at ${first.sat} sat`);
+	}
+	return { quote: bounded, outflow: first.sat + feeRoomSat };
 }
 
 // assertWithinCeiling refuses a quoted outflow that exceeds the per-request
 // spend ceiling. This honors the documented invariant that the budget is
-// asserted on the quoted total outflow, not the invoice face value.
-function assertWithinCeiling(outflowSat: number, ceilingSat: number, envName = "PI402_MAX_SAT_PER_REQUEST"): void {
-	if (!Number.isFinite(outflowSat) || outflowSat <= 0) {
+// asserted on the quoted total outflow, not the invoice face value. A zero is
+// usable only when the backend stated the total exactly.
+function assertWithinCeiling(outflowSat: number, ceilingSat: number, envName: string, zeroIsExact: boolean): void {
+	if (!Number.isFinite(outflowSat) || outflowSat < 0 || (outflowSat === 0 && !zeroIsExact)) {
 		throw new Error(`prepare-send returned an unusable quote (outflow ${outflowSat} sat)`);
 	}
 	if (outflowSat > ceilingSat) {

@@ -100,6 +100,40 @@ test("daily cap rejects once cumulative spend would exceed it", async () => {
 	await policy.assertAllowed(ctx(50));
 });
 
+// The buyer loop checks the daily cap on the challenge's stated amount; the
+// wallet's quote adds the swap fee. The quoted total is held to the cap too
+// (lightninglabs/pi-402#49, item 3).
+test("the daily cap is checked again on the quoted total", async () => {
+	process.env.PI402_MAX_SAT_PER_REQUEST = "1000";
+	process.env.PI402_DAILY_CAP_SAT = "1000";
+	const policy = buildBudgetPolicy(pi);
+	await policy.assertAllowed(ctx(900));
+	policy.assertQuotedOutflow(900, 900);
+
+	// 900 counted, a 100 sat challenge fits, but the 110 sat quote does not.
+	await policy.assertAllowed(ctx(100));
+	assert.throws(
+		() => policy.assertQuotedOutflow(100, 110),
+		(err: Error) => err.message === dailyLimitMessage(110, 900, 1000),
+	);
+});
+
+test("a quoted total within the cap is counted in full", async () => {
+	process.env.PI402_MAX_SAT_PER_REQUEST = "1000";
+	process.env.PI402_DAILY_CAP_SAT = "1000";
+	const policy = buildBudgetPolicy(pi);
+	await policy.assertAllowed(ctx(500));
+	policy.assertQuotedOutflow(500, 520);
+
+	// 520 is counted, so 481 no longer fits and 480 does.
+	await assert.rejects(() => policy.assertAllowed(ctx(481)), /daily limit/);
+	await policy.assertAllowed(ctx(480));
+
+	// A quote at or under the stated amount changes nothing.
+	policy.assertQuotedOutflow(480, 0);
+	await assert.rejects(() => policy.assertAllowed(ctx(1)), /daily limit/);
+});
+
 test("limit refusals say how to proceed and are never retried by Pi", async () => {
 	process.env.PI402_MAX_SAT_PER_REQUEST = "9000";
 	process.env.PI402_DAILY_CAP_SAT = "9500";
