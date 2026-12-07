@@ -15,7 +15,7 @@ wallet, then prompt and watch the L402 loop settle a real payment.
 > [#11](https://github.com/lightninglabs/pi-402/pull/11). Without it there is
 > no `/receipts` to close on (§6), and the token cache is in-memory, so every
 > `pi` process re-buys a bundle. Within one session the reuse story still
-> works, but a restart mid-demo costs another 11,500 sats.
+> works, but a restart mid-demo costs another 11,250 sats.
 
 ## 0. The bootstrapping question, answered
 
@@ -114,7 +114,7 @@ Use `/fund` live, but **pre-fund the day before as the safety net**, so a swap
 server hiccup can't sink the demo:
 
 1. The day before, fund enough for the whole demo plus headroom. A 1M-token
-   Kimi K3 bundle quotes at ~11,500 sats (see §4), so **50k sats** buys four
+   Kimi K3 bundle quotes at ~11,250 sats (see §4), so **50k sats** buys four
    bundles without thinking about it.
 2. Confirm it landed with `/balance`.
 3. On stage, run `/fund 20000`, pay from Wavelength, and watch `/balance` move.
@@ -172,7 +172,7 @@ What actually differs between the profiles:
 | Buyer funding | **you pay from the Wavelength app** | local lnd pays it |
 | Invoice prefix | `lntbs…` | `lnbcrt…` |
 
-Both pin `btcusd.staticrate: 100000` so the quoted bundle is the same 11,500
+Both pin `btcusd.staticrate: 100000` so the quoted bundle is the same 11,250
 sats the deck cites. Set it to `0` to poll Coinbase spot instead, at the cost
 of the number on the slide no longer matching the one on screen.
 
@@ -197,11 +197,11 @@ lightmeter converts Baseten's USD catalog into sats:
 |---|---|---|
 | Baseten lists | $3.00 / MTok | $15.00 / MTok |
 | plus 25% margin | $3.75 | $18.75 |
-| at BTC $100k, rounded **up** | 4 msat/token | 19 msat/token |
+| at BTC $100k | 3,750 msat / 1k tokens | 18,750 msat / 1k tokens |
 
 The bundle is quoted at the blended rate,
-`ceil(bundle_tokens * (in + out) / 2 / 1000)`, so a 1M-token bundle is
-**11,500 sats**. Debits are then direction-weighted, so completions draw the
+`ceil(bundle_tokens * (in + out) / 2 / 1_000_000)`, so a 1M-token bundle is
+**11,250 sats**. Debits are then direction-weighted, so completions draw the
 balance down faster than prompts and the margin holds either way.
 
 At live spot the sat figure moves; the dollar figure does not. Say that out
@@ -220,7 +220,7 @@ export PI402_DAILY_CAP_SAT=100000
 
 The per-request cap is the one that bites: it is asserted against the
 **quoted total outflow** (invoice principal plus swap fee), so it has to sit
-comfortably above 11,500 or the policy declines the payment and the demo dies
+comfortably above 11,250 or the policy declines the payment and the demo dies
 on a budget error rather than anything interesting.
 
 ```bash
@@ -242,7 +242,7 @@ Prompt something that shows off a 1M-token frontier model rather than
 something a 7B could answer. Then narrate what happens while it runs:
 
 1. pi calls the provider, whose `fetch` is the paying fetch.
-2. Aperture answers **402** with the macaroon and an invoice for ~11,500 sats.
+2. Aperture answers **402** with the macaroon and an invoice for ~11,250 sats.
 3. The budget policy asserts the quoted outflow against the caps.
 4. walletdk pays it: **a real Ark to Lightning in-swap**, preimage returned.
 5. The token is cached, the request is retried with `L402 macaroon:preimage`.
@@ -278,7 +278,7 @@ it exactly as it paid the first. Same code path as cold start.
 |---|---|---|
 | Baseten 403, "check the api-key you provided" | The client's L402 `Authorization` shadows the upstream credential | Needs the `Header.Set` director fix (aperture `a3969ce`) |
 | Aperture start-up error about an unset env var | `${BASETEN_API_KEY}` not exported into aperture's environment | Export it in the same shell that launches aperture |
-| "out of budget: this payment is N sat, over the ... per-payment limit" | `PI402_MAX_SAT_PER_REQUEST` below the bundle quote | Raise it above 11,500 |
+| "out of budget: this payment is N sat, over the ... per-payment limit" | `PI402_MAX_SAT_PER_REQUEST` below the bundle quote | Raise it above 11,250 |
 | 402 loops forever | Invoice paid but preimage never observed | Check the swap server and the wallet subscription; the payer waits on the settled entry |
 | Balance shows 0 after `/deposit` | Boarding output not yet confirmed or not yet rolled into a round | This is the §1 latency; pre-fund |
 | `/fund` invoice never settles | Swap server unreachable, or no inbound capacity for the receive | Fall back to the pre-funded balance and keep going |
