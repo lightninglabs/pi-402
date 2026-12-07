@@ -116,9 +116,10 @@ fields from the same file: `bundleValidDays` and, per model, `bundleTokens`,
 prompt tokens lower, `cachedInputPermille` (a cached token's price in
 thousandths of a fresh one, as the meter charges it) or
 `cachedInputUsdPerMtok`. A file with a non-empty `models`
-replaces the built-in list entirely. Pi
+replaces the built-in list entirely. Interactive Pi
 refreshes the menu at startup and when the model picker opens, so a model the
-seller adds shows up without a pi-402 release. A model the built-in list knows
+seller adds shows up without a pi-402 release. `pi -p` and `pi --list-models`
+use the last menu an interactive start fetched. A model the built-in list knows
 keeps its id (`deepseek-ai/DeepSeek-V4-Flash-0731` stays
 `pi402/deepseek-v4-flash`); any other id is its slug's tail, lowercased
 (`zai-org/GLM-5.3-Flash` becomes `pi402/glm-5.3-flash`). The last menu is
