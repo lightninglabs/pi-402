@@ -121,14 +121,16 @@ sequenceDiagram
 
     Pi->>E: load extension
     E->>W: new WalletService()
+    opt not mock
+        E->>S: new FileTokenStore, FileCredentialStore, FileReceiptLog
+    end
+    E->>P: buildBudgetPolicy(pi, receiptLog)
     alt PI402_MOCK_PAYER is 1
         E->>E: payer = MockInvoicePayer
         Note over E,S: tokenStore, credentialStore, receiptLog stay undefined
     else real payer
-        E->>E: payer = WalletInvoicePayer(wallet)
-        E->>S: new FileTokenStore, FileCredentialStore, FileReceiptLog
+        E->>E: payer = WalletInvoicePayer(wallet, policy, onPaid)
     end
-    E->>P: buildBudgetPolicy(pi, receiptLog)
     opt not mock
         E->>Pi: on("session_start", wallet.startAndUnlock)
     end
@@ -369,8 +371,9 @@ rejects entries other than `charge` and `session`.
 
 ## Budget policy
 
-`buildBudgetPolicy` returns a `BuyerPolicy` with one method, `assertAllowed`.
-There are two checks, one per ceiling, and one counter.
+`buildBudgetPolicy` returns a `BudgetPolicy`: the buyer loop's `assertAllowed`,
+plus `assertQuotedOutflow`, which the wallet calls once it has quoted the
+payment. `assertAllowed` has two checks, one per ceiling, and one counter.
 
 ```mermaid
 flowchart TD
@@ -388,8 +391,10 @@ flowchart TD
 
 The defaults are `DEFAULT_MAX_SAT_PER_REQUEST` (1 000 sat) and
 `DEFAULT_DAILY_CAP_SAT` (100 000 sat). `readSatCeiling` rejects a set but
-non-positive or non-numeric value, because `Number("1,000")` is `NaN` and every
-comparison with `NaN` is false, which would let all spending through.
+non-positive, fractional or non-numeric value, because `Number("1,000")` is
+`NaN` and every comparison with `NaN` is false, which would let all spending
+through, and the wallet sends part of the ceiling as a whole-sat
+`max_fee_sat`.
 
 - **Two counters.** The in-memory `spentToday` carries amounts that are
   asserted but not yet settled, and quotes for payments that later failed. The
@@ -407,8 +412,13 @@ comparison with `NaN` is false, which would let all spending through.
   processes are not visible. The overshoot is bounded by the sum of those
   processes' in-flight amounts, each at most the per-request cap.
 
-The policy runs on the seller's stated `amountSat`. The wallet runs its own
-check afterwards on the real cost, covered next.
+The policy runs on the seller's stated `amountSat`. Once the wallet has quoted
+the payment, `assertQuotedOutflow(statedSat, outflowSat)` checks the daily cap
+again on the quoted total, fees included. It takes back the stated amount
+`assertAllowed` counted, then counts the quoted total. It takes it back only
+if `assertAllowed` counted it on the current UTC day; a payment counted before
+midnight counts in full against the new day. A refusal stops the payment
+before dispatch. The wallet's own checks are covered next.
 
 ## Paying an invoice
 
@@ -418,10 +428,15 @@ two-phase send of Wavelength with a second budget check between the phases.
 ```mermaid
 flowchart TD
     A["WalletService.payInvoice(invoice)"] --> B["prepareSend: quote"]
-    B --> C["quotedOutflowSat(quote)"]
+    B --> C["quotedOutflow(quote)"]
     C --> D{"outflow > maxSatPerRequest()?"}
     D -->|"yes"| X["assertWithinCeiling throws, nothing sent"]
-    D -->|"no"| K{"outflow > confirmed balance?"}
+    D -->|"no"| U{"fee unquoted?"}
+    U -->|"yes"| V["prepareSend again with max_fee_sat,<br/>outflow = amount + max_fee_sat"]
+    U -->|"no"| L
+    V --> L{"checkOutflow: daily cap"}
+    L -->|"refuses"| X3["assertQuotedOutflow throws, nothing sent"]
+    L -->|"ok"| K{"outflow > confirmed balance?"}
     K -->|"yes"| X2["assertCanAfford throws, nothing sent"]
     K -->|"no"| E["subscribe, IncludeExisting true"]
     E --> F["sendPrepared(SendIntentID)"]
@@ -437,11 +452,20 @@ flowchart TD
 ```
 
 1. **Quote.** `prepareSend` returns the invoice amount and the swap fee.
-   `quotedOutflowSat` accepts snake_case (gateway) or PascalCase (WASM) keys,
-   and prefers an explicit total-outflow field over principal plus fee.
+   `quotedOutflow` accepts snake_case (gateway) or PascalCase (WASM) keys, and
+   prefers an explicit total-outflow field over principal plus fee. With
+   `total_outflow_known: true` the total is exact, and a zero means credit the
+   swap server already holds covers the invoice. With `total_outflow_known:
+   false` the swap server gave no fee quote: the send is prepared again with
+   `max_fee_sat` set to Wavelength's default in-swap fee cap (1% of the
+   invoice, at least 10 sat), cut to the room left under the ceiling. The swap
+   refuses a higher fee before funding, so the invoice plus that cap is the
+   most the payment can cost, and the checks below use it.
 2. **Check.** `assertWithinCeiling` compares the quoted total outflow to
    `maxSatPerRequest()`. This is the check that sees the fee and the invoice's
    encoded amount; the policy earlier saw only the seller's stated amount.
+   `checkOutflow`, which `WalletInvoicePayer` wires to the policy's
+   `assertQuotedOutflow`, then holds the daily cap to the same total.
    `assertCanAfford` then refuses an outflow above the confirmed balance, so
    an underfunded wallet fails at once instead of timing out in the swap.
 3. **Subscribe first.** The activity stream is opened before `sendPrepared`.
@@ -528,7 +552,8 @@ truth, and the token files are caches that expire and are rewritten.
   `ENOENT`. A transient failure on an intact file must not cause `put` to
   rewrite the file down to a single entry.
 - **Receipt amounts.** `receiptPaidSat` uses `paidSat` when it is a finite
-  positive number, then `amountSat`, then zero. A `NaN` or negative value in a
+  non-negative number (a zero is a payment credit covered), then `amountSat`,
+  then zero. A `NaN` or negative value in a
   shared file would otherwise corrupt or erode the daily total.
 - **Day boundary.** `spentTodaySat` and `/receipts` both compare the first 10
   characters of the ISO timestamp, which is the UTC date.

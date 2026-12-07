@@ -57,24 +57,29 @@ test("readSatCeiling parses a numeric value", () => {
 
 test("readSatCeiling throws on a comma-formatted number", () => {
 	process.env.PI402_MAX_SAT_PER_REQUEST = "1,000";
-	assert.throws(() => readSatCeiling("PI402_MAX_SAT_PER_REQUEST", 1_000), /must be a positive number/);
+	assert.throws(() => readSatCeiling("PI402_MAX_SAT_PER_REQUEST", 1_000), /must be a positive whole number/);
 });
 
 test("readSatCeiling throws on non-numeric junk", () => {
 	process.env.PI402_MAX_SAT_PER_REQUEST = "lots";
-	assert.throws(() => readSatCeiling("PI402_MAX_SAT_PER_REQUEST", 1_000), /must be a positive number/);
+	assert.throws(() => readSatCeiling("PI402_MAX_SAT_PER_REQUEST", 1_000), /must be a positive whole number/);
 });
 
 test("readSatCeiling throws on zero and negatives", () => {
 	process.env.PI402_MAX_SAT_PER_REQUEST = "0";
-	assert.throws(() => readSatCeiling("PI402_MAX_SAT_PER_REQUEST", 1_000), /must be a positive number/);
+	assert.throws(() => readSatCeiling("PI402_MAX_SAT_PER_REQUEST", 1_000), /must be a positive whole number/);
 	process.env.PI402_MAX_SAT_PER_REQUEST = "-5";
-	assert.throws(() => readSatCeiling("PI402_MAX_SAT_PER_REQUEST", 1_000), /must be a positive number/);
+	assert.throws(() => readSatCeiling("PI402_MAX_SAT_PER_REQUEST", 1_000), /must be a positive whole number/);
+});
+
+test("readSatCeiling throws on a fractional value", () => {
+	process.env.PI402_MAX_SAT_PER_REQUEST = "1000.5";
+	assert.throws(() => readSatCeiling("PI402_MAX_SAT_PER_REQUEST", 1_000), /must be a positive whole number/);
 });
 
 test("buildBudgetPolicy throws when a ceiling env is garbage", () => {
 	process.env.PI402_MAX_SAT_PER_REQUEST = "1,000";
-	assert.throws(() => buildBudgetPolicy(pi), /must be a positive number/);
+	assert.throws(() => buildBudgetPolicy(pi), /must be a positive whole number/);
 });
 
 test("maxSatPerRequest reflects the same env the policy reads", () => {
@@ -98,6 +103,40 @@ test("daily cap rejects once cumulative spend would exceed it", async () => {
 	await assert.rejects(() => policy.assertAllowed(ctx(60)), /daily limit/);
 	// A payment that still fits is allowed.
 	await policy.assertAllowed(ctx(50));
+});
+
+// The buyer loop checks the daily cap on the challenge's stated amount; the
+// wallet's quote adds the swap fee. The quoted total is held to the cap too
+// (lightninglabs/pi-402#49, item 3).
+test("the daily cap is checked again on the quoted total", async () => {
+	process.env.PI402_MAX_SAT_PER_REQUEST = "1000";
+	process.env.PI402_DAILY_CAP_SAT = "1000";
+	const policy = buildBudgetPolicy(pi);
+	await policy.assertAllowed(ctx(900));
+	policy.assertQuotedOutflow(900, 900);
+
+	// 900 counted, a 100 sat challenge fits, but the 110 sat quote does not.
+	await policy.assertAllowed(ctx(100));
+	assert.throws(
+		() => policy.assertQuotedOutflow(100, 110),
+		(err: Error) => err.message === dailyLimitMessage(110, 900, 1000),
+	);
+});
+
+test("a quoted total within the cap is counted in full", async () => {
+	process.env.PI402_MAX_SAT_PER_REQUEST = "1000";
+	process.env.PI402_DAILY_CAP_SAT = "1000";
+	const policy = buildBudgetPolicy(pi);
+	await policy.assertAllowed(ctx(500));
+	policy.assertQuotedOutflow(500, 520);
+
+	// 520 is counted, so 481 no longer fits and 480 does.
+	await assert.rejects(() => policy.assertAllowed(ctx(481)), /daily limit/);
+	await policy.assertAllowed(ctx(480));
+
+	// A quote at or under the stated amount changes nothing.
+	policy.assertQuotedOutflow(480, 0);
+	await assert.rejects(() => policy.assertAllowed(ctx(1)), /daily limit/);
 });
 
 test("limit refusals say how to proceed and are never retried by Pi", async () => {
@@ -216,6 +255,74 @@ test("daily counter resets at the UTC day boundary", async () => {
 	} finally {
 		globalThis.Date = realDate;
 	}
+});
+
+// A payment counted just before midnight and quoted just after must not take
+// its stated amount off a payment counted on the new day.
+test("a quote that straddles midnight counts against the new day in full", async () => {
+	process.env.PI402_MAX_SAT_PER_REQUEST = "1000";
+	process.env.PI402_DAILY_CAP_SAT = "1000";
+
+	const realDate = Date;
+	let fakeNow = realDate.parse("2026-07-06T23:59:59.000Z");
+	class FakeDate extends realDate {
+		constructor() {
+			super(fakeNow);
+		}
+	}
+	// @ts-expect-error minimal Date stub for the day-key path used by the policy.
+	globalThis.Date = FakeDate;
+	try {
+		// A rolls the day itself: counted before midnight, quoted after.
+		const quiet = buildBudgetPolicy(pi);
+		await quiet.assertAllowed(ctx(900));
+		fakeNow = realDate.parse("2026-07-07T00:00:01.000Z");
+		quiet.assertQuotedOutflow(900, 900);
+		await assert.rejects(() => quiet.assertAllowed(ctx(101)), /daily limit/);
+
+		// B rolls the day before A's quote arrives.
+		fakeNow = realDate.parse("2026-07-07T23:59:59.000Z");
+		const busy = buildBudgetPolicy(pi);
+		await busy.assertAllowed(ctx(900));
+		fakeNow = realDate.parse("2026-07-08T00:00:01.000Z");
+		await busy.assertAllowed(ctx(500));
+		assert.throws(
+			() => busy.assertQuotedOutflow(900, 900),
+			(err: Error) => err.message === dailyLimitMessage(900, 500, 1000),
+		);
+
+		// With equal amounts A takes back B's stated amount, so B's own
+		// quote is the one refused. The day still holds one payment.
+		fakeNow = realDate.parse("2026-07-08T23:59:59.000Z");
+		const same = buildBudgetPolicy(pi);
+		await same.assertAllowed(ctx(900));
+		fakeNow = realDate.parse("2026-07-09T00:00:01.000Z");
+		await same.assertAllowed(ctx(900));
+		same.assertQuotedOutflow(900, 900);
+		assert.throws(
+			() => same.assertQuotedOutflow(900, 900),
+			(err: Error) => err.message === dailyLimitMessage(900, 900, 1000),
+		);
+	} finally {
+		globalThis.Date = realDate;
+	}
+});
+
+// Two payments of the same amount on the same day each take back their own
+// stated amount, no more.
+test("each quote takes back only its own stated amount", async () => {
+	process.env.PI402_MAX_SAT_PER_REQUEST = "1000";
+	process.env.PI402_DAILY_CAP_SAT = "1000";
+	const policy = buildBudgetPolicy(pi);
+	await policy.assertAllowed(ctx(300));
+	await policy.assertAllowed(ctx(300));
+	policy.assertQuotedOutflow(300, 310);
+	policy.assertQuotedOutflow(300, 310);
+	// 620 counted. A third quote of 300 was never asserted, so nothing is
+	// taken back and it counts in full.
+	assert.throws(() => policy.assertQuotedOutflow(300, 400), /daily limit/);
+	policy.assertQuotedOutflow(300, 380);
+	await assert.rejects(() => policy.assertAllowed(ctx(1)), /daily limit/);
 });
 
 test("paymentScheme defaults to auto so a Payment offer is taken", async (t) => {

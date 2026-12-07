@@ -111,8 +111,8 @@ Until #835 lands, build against a **stub `InvoicePayer`** (fixed preimage, like
 ```ts
 export default function (pi: ExtensionAPI) {
   const wallet = new WalletService();          // holds walletdk WASM handle
-  const payer  = new WalletInvoicePayer(wallet);
   const policy = buildBudgetPolicy(pi);        // from registerFlag values
+  const payer  = new WalletInvoicePayer(wallet, policy);
 
   pi.on("session_start", async () => { await wallet.startAndUnlock(); });
 

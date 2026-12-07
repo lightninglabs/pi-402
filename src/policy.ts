@@ -10,19 +10,20 @@ const DEFAULT_MAX_SAT_PER_REQUEST = 1_000;
 // unset.
 const DEFAULT_DAILY_CAP_SAT = 100_000;
 
-// readSatCeiling parses a positive-integer sat ceiling from an environment
-// variable. A missing value yields the default. A present but non-numeric or
-// non-positive value throws, so a typo like "1,000" fails loudly instead of
-// silently disabling the cap (Number("1,000") is NaN, and every comparison with
-// NaN is false, which would wave all spending through).
+// readSatCeiling parses a positive whole-sat ceiling from an environment
+// variable. A missing value yields the default. A present but non-numeric,
+// fractional or non-positive value throws, so a typo like "1,000" fails loudly
+// instead of silently disabling the cap (Number("1,000") is NaN, and every
+// comparison with NaN is false, which would wave all spending through). The
+// wallet sends part of the ceiling as max_fee_sat, which must be whole sats.
 export function readSatCeiling(name: string, fallback: number): number {
 	const raw = process.env[name];
 	if (raw === undefined || raw === "") {
 		return fallback;
 	}
 	const value = Number(raw);
-	if (!Number.isFinite(value) || value <= 0) {
-		throw new Error(`${name} must be a positive number, got ${JSON.stringify(raw)}`);
+	if (!Number.isSafeInteger(value) || value <= 0) {
+		throw new Error(`${name} must be a positive whole number of sats, got ${JSON.stringify(raw)}`);
 	}
 	return value;
 }
@@ -144,6 +145,16 @@ export interface SpentTodaySource {
 	spentTodaySat(): Promise<number>;
 }
 
+// BudgetPolicy is the buyer policy plus the second daily-cap check the wallet
+// makes once it has quoted a payment.
+export interface BudgetPolicy extends BuyerPolicy {
+	// assertQuotedOutflow holds the daily cap to a payment's quoted total
+	// outflow, fees included. assertAllowed counted the challenge's stated
+	// amount just before; a quote above it is checked again on the full
+	// total, and the difference is counted.
+	assertQuotedOutflow(statedSat: number, outflowSat: number): void;
+}
+
 // buildBudgetPolicy constructs the buyer policy from environment ceilings. The
 // policy is asserted before any wallet action, on the quoted total outflow
 // (invoice principal plus swap fee), so a runaway session cannot drain the
@@ -152,7 +163,7 @@ export interface SpentTodaySource {
 // With a spentToday source, the ledger is read fresh on every assertion and
 // combined with the in-memory counter, so neither a restart nor a concurrent
 // session can reset the day's spend to zero.
-export function buildBudgetPolicy(_pi: ExtensionAPI, spentTodaySource?: SpentTodaySource): BuyerPolicy {
+export function buildBudgetPolicy(_pi: ExtensionAPI, spentTodaySource?: SpentTodaySource): BudgetPolicy {
 	const perRequestCap = maxSatPerRequest();
 	const dailyCapSat = readSatCeiling("PI402_DAILY_CAP_SAT", DEFAULT_DAILY_CAP_SAT);
 
@@ -160,6 +171,17 @@ export function buildBudgetPolicy(_pi: ExtensionAPI, spentTodaySource?: SpentTod
 	// day boundary.
 	let spentToday = 0;
 	let currentDay = utcDayKey(new Date());
+	// statedToday counts the stated amounts assertAllowed added to spentToday
+	// on the current day that no quote check has taken back yet, by amount.
+	// A quote check subtracts its stated amount only when it is here, so a
+	// payment counted before midnight cannot take another payment's amount
+	// off the new day.
+	let statedToday = new Map<number, number>();
+	const rollOver = (day: string) => {
+		currentDay = day;
+		spentToday = 0;
+		statedToday = new Map();
+	};
 
 	return {
 		async assertAllowed(ctx: { amountSat: number; host: string; url: string; routeId?: string }): Promise<void> {
@@ -183,8 +205,7 @@ export function buildBudgetPolicy(_pi: ExtensionAPI, spentTodaySource?: SpentTod
 			// counter update.
 			const day = utcDayKey(new Date());
 			if (day !== currentDay) {
-				currentDay = day;
-				spentToday = 0;
+				rollOver(day);
 			}
 
 			if (ctx.amountSat > perRequestCap) {
@@ -216,6 +237,38 @@ export function buildBudgetPolicy(_pi: ExtensionAPI, spentTodaySource?: SpentTod
 			// payment still consumes budget), which is the safe direction for a
 			// spend cap; a clean rollback needs a hook the library does not offer.
 			spentToday = effectiveSpent + ctx.amountSat;
+			statedToday.set(ctx.amountSat, (statedToday.get(ctx.amountSat) ?? 0) + 1);
+		},
+
+		// assertQuotedOutflow runs after the wallet's quote, before dispatch.
+		// The buyer loop always calls assertAllowed with the stated amount
+		// right before it pays, so when that happened today the counter
+		// already holds the amount and what was counted before this payment
+		// is the counter less it. When it was counted on a day that has since
+		// ended, the whole payment counts against this one. A concurrent
+		// assertion in between only raises the counter, which errs
+		// conservative. Synchronous, like the tail of assertAllowed.
+		assertQuotedOutflow(statedSat: number, outflowSat: number): void {
+			const day = utcDayKey(new Date());
+			if (day !== currentDay) {
+				rollOver(day);
+			}
+
+			let countedBefore = spentToday;
+			const pending = statedToday.get(statedSat) ?? 0;
+			if (pending > 0) {
+				countedBefore = Math.max(0, spentToday - statedSat);
+				if (pending === 1) {
+					statedToday.delete(statedSat);
+				} else {
+					statedToday.set(statedSat, pending - 1);
+				}
+			}
+
+			if (countedBefore + outflowSat > dailyCapSat) {
+				throw new Error(dailyLimitMessage(outflowSat, countedBefore, dailyCapSat));
+			}
+			spentToday = Math.max(spentToday, countedBefore + outflowSat);
 		},
 	};
 }
@@ -237,6 +290,20 @@ export function perPaymentLimitMessage(
 	return (
 		`${OUT_OF_BUDGET} ${payment} is ${formatSat(amountSat)} sat, over the ${formatSat(capSat)} sat ` +
 		`per-payment limit (${envName}). Raise it and restart Pi to allow it.`
+	);
+}
+
+// unknownFeeLimitMessage explains an invoice that leaves no room under the
+// per-payment limit for a swap fee the swap server would not quote.
+export function unknownFeeLimitMessage(
+	amountSat: number,
+	capSat: number,
+	envName = "PI402_MAX_SAT_PER_REQUEST",
+): string {
+	return (
+		`${OUT_OF_BUDGET} this payment is ${formatSat(amountSat)} sat before fees, and the swap server did not ` +
+		`quote its fee, so the ${formatSat(capSat)} sat per-payment limit (${envName}) leaves nothing to pay one. ` +
+		`Raise it and restart Pi to allow it.`
 	);
 }
 

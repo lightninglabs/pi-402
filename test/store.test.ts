@@ -3,7 +3,13 @@ import { chmod, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/prom
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { FileCredentialStore, FileReceiptLog, FileTokenStore, type ReceiptRecord } from "../src/store.ts";
+import {
+	FileCredentialStore,
+	FileReceiptLog,
+	FileTokenStore,
+	type ReceiptRecord,
+	receiptPaidSat,
+} from "../src/store.ts";
 
 async function tempDir(): Promise<string> {
 	return mkdtemp(join(tmpdir(), "pi402-store-"));
@@ -364,4 +370,20 @@ test("FileCredentialStore sets aside a corrupt file instead of failing", async (
 
 	const entries = await readdir(dir);
 	assert.ok(entries.some((name) => name.endsWith(".corrupt")));
+});
+
+// Credit the swap server already holds can cover an invoice entirely, and the
+// wallet then records paidSat 0. That zero is the outflow, not a missing value
+// (lightninglabs/pi-402#49, item 5).
+test("receiptPaidSat keeps an explicit zero and falls back only when paidSat is unusable", () => {
+	assert.equal(receiptPaidSat(receipt({ paidSat: 0, amountSat: 100 })), 0);
+	assert.equal(receiptPaidSat(receipt({ paidSat: 104, amountSat: 100 })), 104);
+	for (const paidSat of [undefined, -5, Number.NaN, "", "abc"]) {
+		assert.equal(
+			receiptPaidSat(receipt({ paidSat: paidSat as number, amountSat: 100 })),
+			100,
+			`paidSat ${String(paidSat)}`,
+		);
+	}
+	assert.equal(receiptPaidSat(receipt({ paidSat: undefined, amountSat: 0 })), 0);
 });

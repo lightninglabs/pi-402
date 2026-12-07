@@ -292,18 +292,32 @@ export interface ReceiptRecord extends ClientReceipt {
 
 // receiptPaidSat extracts the paid amount of a receipt: the payer-reported
 // outflow (paidSat, fees included) when usable, the invoice face value as
-// the fallback, zero otherwise. Only finite positive values count: one
+// the fallback, zero otherwise. A paidSat of zero is usable: it records a
+// payment that credit already held by the swap server covered, with nothing
+// leaving the wallet. Only finite, non-negative numbers count: one
 // non-numeric string in a shared file would NaN-poison the day total (NaN
 // loses every cap comparison, silently disabling the daily ceiling), and a
 // negative value would subtract from it, eroding the cap the same way.
 export function receiptPaidSat(receipt: ReceiptRecord): number {
-	for (const value of [receipt.paidSat, receipt.amountSat]) {
-		const paid = Number(value ?? Number.NaN);
-		if (Number.isFinite(paid) && paid > 0) {
-			return paid;
-		}
+	const paid = satValue(receipt.paidSat);
+	if (paid !== undefined && paid >= 0) {
+		return paid;
 	}
-	return 0;
+	const amount = satValue(receipt.amountSat);
+	return amount !== undefined && amount > 0 ? amount : 0;
+}
+
+// satValue reads a sat amount written as a number or a numeric string. A
+// blank string is missing, not zero.
+function satValue(value: unknown): number | undefined {
+	if (typeof value === "string" && value.trim() === "") {
+		return undefined;
+	}
+	if (typeof value !== "number" && typeof value !== "string") {
+		return undefined;
+	}
+	const sat = Number(value);
+	return Number.isFinite(sat) ? sat : undefined;
 }
 
 // FileReceiptLog is an append-only newline-delimited JSON ledger of settled

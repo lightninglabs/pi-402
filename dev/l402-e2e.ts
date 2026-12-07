@@ -108,8 +108,9 @@ async function main() {
 
 	line("2. wiring pi-402's buyer loop");
 	const stateDir = dataDir();
-	const payer = new WalletInvoicePayer(wallet);
 	const receiptLog = new FileReceiptLog(join(stateDir, "receipts.ndjson"));
+	const policy = buildBudgetPolicy({} as never, receiptLog);
+	const payer = new WalletInvoicePayer(wallet, policy);
 
 	// Pass the durable stores straight through. FileTokenStore is itself a
 	// TokenStore, so wrapping it in a TokenCache would hand the buyer loop an
@@ -117,7 +118,6 @@ async function main() {
 	// request would re-purchase a bundle it had already paid for.
 	const tokenStore = new FileTokenStore(join(stateDir, "tokens.json"));
 	const credentialStore = new FileCredentialStore(join(stateDir, "credentials.json"));
-	const policy = buildBudgetPolicy({} as never, receiptLog);
 
 	console.log(`    tokens:      ${join(stateDir, "tokens.json")}`);
 	console.log(`    credentials: ${join(stateDir, "credentials.json")}`);
