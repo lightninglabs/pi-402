@@ -112,7 +112,10 @@ file (`<origin>/pi402.json`, the file the bundle bar reads): each key of
 (`["text", "image"]`), `reasoning`, `contextTokens` (the context window) and
 `maxTokens`. The file needs `"version": 1`. The bundle bar reads its own
 fields from the same file: `bundleValidDays` and, per model, `bundleTokens`,
-`inputUsdPerMtok` and `outputUsdPerMtok`. A file with a non-empty `models`
+`inputUsdPerMtok`, `outputUsdPerMtok` and, for a seller that prices cached
+prompt tokens lower, `cachedInputPermille` (a cached token's price in
+thousandths of a fresh one, as the meter charges it) or
+`cachedInputUsdPerMtok`. A file with a non-empty `models`
 replaces the built-in list entirely. Pi
 refreshes the menu at startup and when the model picker opens, so a model the
 seller adds shows up without a pi-402 release. A model the built-in list knows

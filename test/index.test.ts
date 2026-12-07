@@ -332,3 +332,84 @@ test("model_select finds a menu model's bundle under its wire id", async () => {
 	await handlers.get("model_select")?.({ model: { provider: "pi402", id: "new-model-1" } }, ui.ctx);
 	assert.match(ui.statuses.at(-1) ?? "", /~310k\/500k tok/);
 });
+
+test("a response with cached usage reaches the bundle bar through onUsage", async () => {
+	fakeRuntime(() => 10_000);
+	const { createServer } = await import("node:http");
+	const { mkdir, readFile, writeFile } = await import("node:fs/promises");
+
+	// The seller answers one SSE response: 1,000 prompt tokens, all cached.
+	const server = createServer((req, res) => {
+		req.resume();
+		req.on("end", () => {
+			const usage = {
+				prompt_tokens: 1_000,
+				completion_tokens: 0,
+				total_tokens: 1_000,
+				prompt_tokens_details: { cached_tokens: 1_000 },
+			};
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.write(`data: ${JSON.stringify({ id: "1", choices: [{ index: 0, delta: { content: "hi" } }] })}\n\n`);
+			res.write(`data: ${JSON.stringify({ id: "1", choices: [], usage })}\n\n`);
+			res.end("data: [DONE]\n\n");
+		});
+	});
+	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+	const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+	process.env.L402_PROXY_URL = `${origin}/api/v1`;
+
+	// Requests to the seller reach the local server; anything else stays
+	// offline, the footer's dollar rate included.
+	globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const url = input instanceof Request ? input.url : String(input);
+		if (url.startsWith(origin)) {
+			return saved.fetch(input, init);
+		}
+		throw new Error("offline");
+	}) as typeof fetch;
+
+	const dir = process.env.PI402_DATA_DIR as string;
+	await mkdir(dir, { recursive: true });
+	const path = join(dir, "bundles.json");
+	const key = `${origin}|deepseek-v4-1-flash`;
+	const bundle = {
+		model: "deepseek-v4-1-flash",
+		bundleTokens: 500_000,
+		remaining: 310_000,
+		startedAt: Date.now(),
+		validDays: 30,
+		inputUsdPerMtok: 0.375,
+		outputUsdPerMtok: 1.5,
+		cachedInputPermille: 100,
+	};
+	await writeFile(path, JSON.stringify({ version: 1, bundles: { [key]: bundle } }));
+
+	const provider = loadProvider();
+
+	try {
+		const model = {
+			id: "deepseek-v4-1-flash",
+			api: "l402-openai",
+			provider: "pi402",
+			baseUrl: `${origin}/api/v1`,
+			maxTokens: 3_000,
+		};
+		for await (const _event of provider.streamSimple(model, { messages: [] }, {})) {
+			// Drain.
+		}
+
+		// The debit lands in the background after the stream ends.
+		let remaining = bundle.remaining;
+		for (let i = 0; i < 100 && remaining === bundle.remaining; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			remaining = JSON.parse(await readFile(path, "utf8")).bundles[key].remaining;
+		}
+
+		// 1,000 cached tokens at 100 permille of 0.375, against a 1.875 rate
+		// sum: ceil(2 * 1,000 * 0.0375 / 1.875) = 40, not the 400 a fresh
+		// prompt would cost.
+		assert.equal(remaining, 309_960);
+	} finally {
+		server.close();
+	}
+});
