@@ -11,7 +11,7 @@ servestatic: false
 autocert: false
 dbbackend: "sqlite"
 sqlite:
-  databasefilename: "aperture.db"
+  dbfile: "aperture.db"
 authenticator:
   network: "regtest"
   wavelengthgateway: "http://localhost:10061"

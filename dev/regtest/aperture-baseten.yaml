@@ -1,7 +1,7 @@
 # Aperture seller config for the tier-2 stack with the real Baseten upstream.
 # Aperture holds the model credential; pi never sees it. The key is read from
-# the environment at startup (requires the ${ENV} header expansion from the
-# aperture inference-pricing branch), so no secret lives in this file.
+# the environment at startup (the ${ENV} header expansion on aperture master,
+# which also reads sqlite.dbfile), so no secret lives in this file.
 #
 # Adjust the sqlite/tls/macaroon paths to your scratch directory before use.
 listenaddr: "127.0.0.1:8404"
@@ -10,7 +10,7 @@ servestatic: false
 autocert: false
 dbbackend: "sqlite"
 sqlite:
-  databasefilename: "aperture.db"
+  dbfile: "aperture.db"
 authenticator:
   network: "regtest"
   # The invoice node: the compose stack's lnd-client, reachable on the host.
