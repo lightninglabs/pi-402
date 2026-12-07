@@ -21,7 +21,7 @@ servestatic: false
 autocert: false
 dbbackend: "sqlite"
 sqlite:
-  databasefilename: "aperture-mpp.db"  # under the signet state dir
+  dbfile: "aperture-mpp.db"  # under the signet state dir
 authenticator:
   network: "signet"
   wavelengthgateway: "http://localhost:10161"

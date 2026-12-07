@@ -22,24 +22,24 @@ models:
   "zai-org/GLM-5.2":
     inputusdpermtok: 1.40
     outputusdpermtok: 4.40
-  # A 1M-token bundle quotes at 11,500 sats at the pinned rate below: the
-  # margin lifts the rates to 3.75 and 18.75 msat/token, which round up to 4
-  # and 19, and the bundle is priced at the blended average,
-  # ceil(1_000_000 * (4 + 19) / 2 / 1000).
+  # A 1M-token bundle quotes at 11,250 sats at the pinned rate below: the
+  # margin lifts the rates to 3,750 and 18,750 msat per thousand tokens, and
+  # the bundle is priced at the blended average,
+  # ceil(1_000_000 * (3750 + 18750) / 2_000_000).
   "moonshotai/Kimi-K3":
     inputusdpermtok: 3.00
     outputusdpermtok: 15.00
-  # Kimi K3.1 Pro: 1M context. A 1M-token bundle quotes at 8,000 sats at the
-  # pinned rate below: the margin lifts the rates to 2.5 and 12.5 msat/token,
-  # which round up to 3 and 13, and the bundle is priced at the blended
-  # average, ceil(1_000_000 * (3 + 13) / 2 / 1000).
+  # Kimi K3.1 Pro: 1M context. A 1M-token bundle quotes at 7,500 sats at the
+  # pinned rate below: the margin lifts the rates to 2,500 and 12,500 msat per
+  # thousand tokens, and the bundle is priced at the blended average,
+  # ceil(1_000_000 * (2500 + 12500) / 2_000_000).
   "moonshotai/Kimi-K3.1-Pro":
     inputusdpermtok: 2.00
     outputusdpermtok: 10.00
 pricing:
   marginpercent: 25
   btcusd:
-    # Pinned rather than polled, so the quoted bundle price is the same 11,500
+    # Pinned rather than polled, so the quoted bundle price is the same 11,250
     # sats the deck cites. Set this to 0 to poll Coinbase spot instead, at the
     # cost of the number on the slide no longer matching the one on screen.
     staticrate: 100000

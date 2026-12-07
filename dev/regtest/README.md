@@ -25,8 +25,8 @@ buyer ──▶ aperture :8404 ──▶ upstream :8410 (fake OpenAI or Baseten)
 4. **aperture**: needs alice's `tls.cert`, `admin.macaroon` + `invoice.macaroon`
    copied out of the container, a config with `insecure: true`,
    `authenticator.lndhost: localhost:10035`, and the service block pointing
-   `dynamicprice.grpcaddress` at meterd with `metered: true`. Note the
-   sqlite key is `sqlite.databasefilename`, not `dbfile`.
+   `dynamicprice.grpcaddress` at meterd with `metered: true`. The sqlite
+   key is `sqlite.dbfile`; aperture master refuses `databasefilename`.
 
 ## Verified flows (2026-07-06)
 
