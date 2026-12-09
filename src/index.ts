@@ -121,6 +121,15 @@ export default function (pi: ExtensionAPI): void {
 	// so every run shares one service instead of starting a second runtime.
 	const wallet = sharedWalletService();
 
+	// Take the wallet password and mnemonic out of the environment now, before
+	// any session starts and whatever the payer mode, so the tools and other
+	// processes a session starts do not inherit them. The service outlives a
+	// reload, so one made by an older version of this package may not have
+	// the method yet; it starts doing this once Pi is restarted.
+	if (typeof wallet.takeSecrets === "function") {
+		wallet.takeSecrets();
+	}
+
 	// The footer status shows the wallet balance, and a one-line notice marks
 	// each payment, so an agent that spends on its own never does it silently.
 	// The UI handle arrives with session_start; it is a convenience only, so a

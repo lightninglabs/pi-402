@@ -194,6 +194,13 @@ stateDiagram-v2
   via `/v1/wallet/create` only if unlock failed because no wallet exists. It
   sets `ready` immediately and does not poll.
 
+`PI402_WALLET_PASSWORD` and `PI402_WALLET_MNEMONIC` are taken out of the
+environment when the extension loads: the factory calls `takeSecrets`, which
+copies them into the service and deletes them from `process.env`, in mock mode
+too. A retry, a restart of the runtime and a later `session_start` use the
+copy. The sidecar path asks for the password only when the wallet is not
+already unlocked.
+
 In both backends the create path is entered only when `isWalletMissingError`
 matches. A wrong password or an unreachable daemon rethrows, so it cannot cause
 a second wallet to be created. In the embedded backend, `createEmbeddedWallet`

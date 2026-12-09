@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -412,4 +413,40 @@ test("a response with cached usage reaches the bundle bar through onUsage", asyn
 	} finally {
 		server.close();
 	}
+});
+
+// childSees reports which of the wallet's secret variables a process started
+// now inherits.
+function childSees(): string[] {
+	const names = ["PI402_WALLET_PASSWORD", "PI402_WALLET_MNEMONIC"];
+	const script = `process.stdout.write(JSON.stringify(${JSON.stringify(names)}.filter((n) => n in process.env)))`;
+	return JSON.parse(execFileSync(process.execPath, ["-e", script], { encoding: "utf8" }));
+}
+
+for (const mock of [false, true]) {
+	test(`loading the extension takes the wallet secrets out of the environment${mock ? ", in mock mode too" : ""}`, () => {
+		process.env.PI402_WALLET_PASSWORD = "a password of my own";
+		process.env.PI402_WALLET_MNEMONIC = "alpha beta gamma delta";
+		if (mock) {
+			process.env.PI402_MOCK_PAYER = "1";
+		}
+		assert.deepEqual(childSees(), ["PI402_WALLET_PASSWORD", "PI402_WALLET_MNEMONIC"]);
+
+		// No session has started: the factory alone must clear them, so
+		// nothing a session starts first can inherit them.
+		const handlers = loadExtension();
+		assert.equal(handlers.has("session_start"), !mock);
+
+		assert.equal(process.env.PI402_WALLET_PASSWORD, undefined);
+		assert.equal(process.env.PI402_WALLET_MNEMONIC, undefined);
+		assert.deepEqual(childSees(), []);
+	});
+}
+
+test("a wallet service kept from an older version does not stop the extension loading", () => {
+	// Pi re-runs the factory on a reload, and the service on globalThis may
+	// have been made by a version of this package without takeSecrets.
+	(globalThis as any)[WALLET_KEY] = { startAndUnlock: async () => {} };
+
+	assert.doesNotThrow(() => loadExtension());
 });
