@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -485,6 +486,263 @@ test("startAndUnlock restores a supplied mnemonic and writes no seed file", asyn
 		stub.restore();
 		env.restore();
 		delete process.env.PI402_WALLET_MNEMONIC;
+	}
+});
+
+// SECRET_VARS are the two variables the wallet takes out of the environment.
+const SECRET_VARS = ["PI402_WALLET_PASSWORD", "PI402_WALLET_MNEMONIC"] as const;
+
+// secretEnv sets the wallet password and restore mnemonic the way an operator
+// would, and clears them afterwards whatever the test left behind.
+function secretEnv(password: string, mnemonic?: string): { restore: () => void } {
+	process.env.PI402_WALLET_PASSWORD = password;
+	if (mnemonic !== undefined) {
+		process.env.PI402_WALLET_MNEMONIC = mnemonic;
+	}
+	return {
+		restore: () => {
+			for (const name of SECRET_VARS) {
+				delete process.env[name];
+			}
+		},
+	};
+}
+
+// childSees reports which of the two variables a process started now inherits.
+function childSees(): string[] {
+	const script = `process.stdout.write(JSON.stringify(${JSON.stringify(SECRET_VARS)}.filter((n) => n in process.env)))`;
+	return JSON.parse(execFileSync(process.execPath, ["-e", script], { encoding: "utf8" }));
+}
+
+const b64 = (text: string) => Buffer.from(text).toString("base64");
+
+test("startAndUnlock takes the password and mnemonic out of the environment", async () => {
+	const env = await walletDirEnv();
+	const secrets = secretEnv("a password of my own", "alpha beta gamma delta");
+
+	// A child started before the bootstrap inherits both, which is what the
+	// later assertion is measured against.
+	assert.deepEqual(childSees(), [...SECRET_VARS]);
+
+	const stub = embeddedStub({
+		start: () => ({}),
+		unlockWallet: () => {
+			throw new Error("wallet does not exist");
+		},
+		createWallet: () => ({}),
+		status: () => ({ Ready: true }),
+	});
+
+	try {
+		await new WalletService().startAndUnlock();
+
+		// Both values reached the wallet.
+		const create = stub.calls.find((call) => call.method === "createWallet");
+		assert.equal(create?.req.WalletPassword, b64("a password of my own"));
+		assert.deepEqual(create?.req.Mnemonic, ["alpha", "beta", "gamma", "delta"]);
+
+		for (const name of SECRET_VARS) {
+			assert.equal(process.env[name], undefined, `${name} must be gone from the environment`);
+		}
+		assert.deepEqual(childSees(), [], "a process started after the bootstrap must not inherit either");
+	} finally {
+		stub.restore();
+		env.restore();
+		secrets.restore();
+	}
+});
+
+test("a failed bootstrap clears the environment, and a retry uses the values it held", async () => {
+	const env = await walletDirEnv();
+	const secrets = secretEnv("a password of my own", "alpha beta gamma delta");
+
+	let creates = 0;
+	const stub = embeddedStub({
+		start: () => ({}),
+		unlockWallet: () => {
+			throw new Error("wallet does not exist");
+		},
+		createWallet: () => {
+			creates++;
+			if (creates === 1) {
+				throw new Error("daemon fault");
+			}
+			return {};
+		},
+		status: () => ({ Ready: true }),
+	});
+
+	try {
+		const wallet = new WalletService();
+		await assert.rejects(() => wallet.startAndUnlock(), /daemon fault/);
+
+		for (const name of SECRET_VARS) {
+			assert.equal(process.env[name], undefined, `${name} must not linger after a failed bootstrap`);
+		}
+		assert.deepEqual(childSees(), []);
+
+		// The retry has no environment to read. It must still send the
+		// operator's password and restore the operator's seed, not fall
+		// back to the dev default and a freshly generated wallet.
+		await wallet.startAndUnlock();
+
+		const retry = stub.calls.filter((call) => call.method === "createWallet")[1];
+		assert.equal(retry.req.WalletPassword, b64("a password of my own"));
+		assert.deepEqual(retry.req.Mnemonic, ["alpha", "beta", "gamma", "delta"]);
+		assert.ok(!existsSync(join(env.dir, "seed.txt")), "a restore must not write a seed file");
+	} finally {
+		stub.restore();
+		env.restore();
+		secrets.restore();
+	}
+});
+
+test("a second unlock after a stop uses the held password, on mainnet too", async () => {
+	const env = await walletDirEnv();
+	const secrets = secretEnv("a password of my own");
+	process.env.PI402_NETWORK = "mainnet";
+
+	const stub = embeddedStub({
+		start: () => ({}),
+		unlockWallet: () => ({}),
+		status: () => ({ Ready: true }),
+		stop: () => ({}),
+	});
+
+	try {
+		const wallet = new WalletService();
+		await wallet.startAndUnlock();
+		assert.equal(process.env.PI402_WALLET_PASSWORD, undefined);
+
+		// Mainnet refuses the dev default, so a second unlock that went
+		// back to the now empty environment would be refused here.
+		await wallet.stop();
+		await wallet.startAndUnlock();
+
+		const unlocks = stub.calls.filter((call) => call.method === "unlockWallet");
+		assert.deepEqual(
+			unlocks.map((call) => call.req.WalletPassword),
+			[b64("a password of my own"), b64("a password of my own")],
+		);
+	} finally {
+		stub.restore();
+		env.restore();
+		secrets.restore();
+		delete process.env.PI402_NETWORK;
+	}
+});
+
+test("the sidecar unlock takes the password out of the environment and keeps it for a retry", async () => {
+	const secrets = secretEnv("a password of my own");
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+
+	// The gateway is a separate daemon reached over HTTP, so the password
+	// travels in the request body and never through a child's environment.
+	const sent: string[] = [];
+	const original = globalThis.fetch;
+	globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+		const path = new URL(String(url)).pathname;
+		if (path === "/v1/wallet/status") {
+			return Response.json({ unlocked: false });
+		}
+		assert.equal(path, "/v1/wallet/unlock");
+		sent.push(JSON.parse(String(init?.body)).wallet_password);
+		if (sent.length === 1) {
+			return Response.json({ code: 13, message: "internal error" }, { status: 500 });
+		}
+		return Response.json({});
+	}) as typeof fetch;
+
+	try {
+		const wallet = new WalletService();
+		await assert.rejects(() => wallet.startAndUnlock(), /internal error/);
+		assert.equal(process.env.PI402_WALLET_PASSWORD, undefined, "must not linger after a failed unlock");
+		assert.deepEqual(childSees(), []);
+
+		await wallet.startAndUnlock();
+		assert.deepEqual(sent, [b64("a password of my own"), b64("a password of my own")]);
+	} finally {
+		globalThis.fetch = original;
+		secrets.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a password set again before a retry replaces the one held", async () => {
+	const secrets = secretEnv("the first password");
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+
+	const sent: string[] = [];
+	const original = globalThis.fetch;
+	globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+		const path = new URL(String(url)).pathname;
+		if (path === "/v1/wallet/status") {
+			return Response.json({ unlocked: false });
+		}
+		sent.push(JSON.parse(String(init?.body)).wallet_password);
+		if (sent.length === 1) {
+			return Response.json({ code: 13, message: "internal error" }, { status: 500 });
+		}
+		return Response.json({});
+	}) as typeof fetch;
+
+	try {
+		const wallet = new WalletService();
+		await assert.rejects(() => wallet.startAndUnlock(), /internal error/);
+
+		process.env.PI402_WALLET_PASSWORD = "the second password";
+		await wallet.startAndUnlock();
+
+		assert.deepEqual(sent, [b64("the first password"), b64("the second password")]);
+		assert.equal(process.env.PI402_WALLET_PASSWORD, undefined);
+	} finally {
+		globalThis.fetch = original;
+		secrets.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a sidecar that is already unlocked needs no password, on mainnet too", async () => {
+	// A second process on the same sidecar, such as a Pi started from the
+	// first, does not inherit the password. It must still come up when the
+	// daemon is unlocked, and still refuse the default when it is not.
+	process.env.PI402_NETWORK = "mainnet";
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+
+	let unlocked = true;
+	const paths: string[] = [];
+	const original = globalThis.fetch;
+	globalThis.fetch = (async (url: string | URL | Request) => {
+		paths.push(new URL(String(url)).pathname);
+		return Response.json({ unlocked });
+	}) as typeof fetch;
+
+	try {
+		await new WalletService().startAndUnlock();
+		assert.deepEqual(paths, ["/v1/wallet/status"]);
+
+		unlocked = false;
+		await assert.rejects(() => new WalletService().startAndUnlock(), /default password/);
+		assert.deepEqual(paths, ["/v1/wallet/status", "/v1/wallet/status"], "nothing is sent with the default");
+	} finally {
+		globalThis.fetch = original;
+		delete process.env.PI402_NETWORK;
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("the embedded wallet refuses the default password on mainnet before the runtime loads", async () => {
+	const env = await walletDirEnv();
+	process.env.PI402_NETWORK = "mainnet";
+	const stub = embeddedStub({});
+
+	try {
+		await assert.rejects(() => new WalletService().startAndUnlock(), /default password/);
+		assert.deepEqual(stub.calls, []);
+	} finally {
+		stub.restore();
+		env.restore();
+		delete process.env.PI402_NETWORK;
 	}
 });
 

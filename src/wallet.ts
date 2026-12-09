@@ -143,6 +143,10 @@ export class WalletService {
 	// stopped records that stop() has run, so a second call does nothing.
 	private stopped = false;
 
+	// secrets holds the wallet password and the restore mnemonic once they
+	// have been taken out of the environment. See takeSecrets.
+	private secrets: WalletSecrets = { password: undefined, mnemonic: undefined };
+
 	// startAndUnlock brings up the selected backend and unlocks the wallet,
 	// creating it on the first run. It is bootstrapped once per session from
 	// the session_start hook.
@@ -157,7 +161,7 @@ export class WalletService {
 		this.runtimeExited = false;
 		this.stopped = false;
 
-		const password = resolveWalletPassword();
+		const supplied = this.takeSecrets().password;
 
 		this.gateway = process.env.PI402_WALLETD_GATEWAY;
 		if (this.gateway) {
@@ -183,7 +187,12 @@ export class WalletService {
 				}
 			}
 
+			// The password is resolved only when it is needed. A second
+			// process on a sidecar that is already unlocked, such as a Pi
+			// started from this one, no longer inherits the variable and
+			// has no use for it.
 			if (!unlocked) {
+				const password = resolveWalletPassword(supplied);
 				const passwordB64 = Buffer.from(password).toString("base64");
 				try {
 					await this.rest("/v1/wallet/unlock", { wallet_password: passwordB64 });
@@ -200,6 +209,8 @@ export class WalletService {
 			this.ready = true;
 			return;
 		}
+
+		const password = resolveWalletPassword(supplied);
 
 		this.call = await loadWavewalletdk((err) => this.noteRuntimeExit(err));
 		await this.call("start", startConfigFromEnv());
@@ -236,6 +247,35 @@ export class WalletService {
 		this.ready = true;
 	}
 
+	// takeSecrets moves PI402_WALLET_PASSWORD and PI402_WALLET_MNEMONIC out of
+	// the environment and into this service, so that a process started later
+	// does not inherit them.
+	//
+	// The extension calls it when it loads, in mock mode too, so nothing a
+	// session starts afterwards inherits the two values. startAndUnlock calls
+	// it again before the unlock is tried, which picks up a value set since. A
+	// retry in the same process, a restart of the embedded runtime, and a
+	// later session_start all find the values here: the service is
+	// process-wide (see sharedWalletService) and nothing else reads the two
+	// variables. A value set again later replaces the copy held here.
+	//
+	// This only keeps the two values out of inherited environments. It is not
+	// a security boundary. The operating system still shows the environment
+	// the process was started with (ps, /proc) to anything that runs as the
+	// same user, and the seed file and the wallet database stay readable by
+	// that user too.
+	takeSecrets(): WalletSecrets {
+		for (const [name, field] of SECRET_ENV) {
+			const value = process.env[name];
+			if (value !== undefined) {
+				this.secrets[field] = value;
+			}
+			delete process.env[name];
+		}
+
+		return this.secrets;
+	}
+
 	// createEmbeddedWallet makes the wallet on first run, restoring a seed the
 	// operator supplied or generating one and writing it down.
 	//
@@ -245,7 +285,7 @@ export class WalletService {
 	// warned anyone that was possible.
 	private async createEmbeddedWallet(passwordB64: string): Promise<void> {
 		const call = this.requireCall();
-		const mnemonic = restoreMnemonic();
+		const mnemonic = restoreMnemonic(this.secrets.mnemonic);
 
 		const req: Record<string, unknown> = { WalletPassword: passwordB64 };
 		if (mnemonic.length > 0) {
@@ -788,10 +828,24 @@ function walletDataDir(): string {
 // SEED_FILE is the name the generated mnemonic is written under.
 const SEED_FILE = "seed.txt";
 
-// restoreMnemonic reads a seed the operator wants restored, as the words
-// separated by whitespace. Empty means generate a fresh one.
-function restoreMnemonic(): string[] {
-	const raw = (process.env.PI402_WALLET_MNEMONIC ?? "").trim();
+// WalletSecrets is the wallet password and the restore mnemonic as they were
+// set in the environment, or undefined where one was not set.
+interface WalletSecrets {
+	password: string | undefined;
+	mnemonic: string | undefined;
+}
+
+// SECRET_ENV names the environment variables WalletService.takeSecrets moves
+// into memory, and the field each one lands in.
+const SECRET_ENV: ReadonlyArray<[string, keyof WalletSecrets]> = [
+	["PI402_WALLET_PASSWORD", "password"],
+	["PI402_WALLET_MNEMONIC", "mnemonic"],
+];
+
+// restoreMnemonic splits a seed the operator wants restored into its words,
+// which are separated by whitespace. Empty means generate a fresh one.
+function restoreMnemonic(supplied: string | undefined): string[] {
+	const raw = (supplied ?? "").trim();
 	if (raw === "") {
 		return [];
 	}
@@ -889,11 +943,12 @@ function envFlag(name: string): boolean | undefined {
 	return raw === "1" || raw.toLowerCase() === "true";
 }
 
-// resolveWalletPassword returns the wallet password from the environment. On
-// mainnet it refuses the built-in dev default: a real-money wallet fronted by an
-// unauthenticated local gateway must not ship with a public, hardcoded password.
-function resolveWalletPassword(): string {
-	const password = process.env.PI402_WALLET_PASSWORD ?? DEFAULT_WALLET_PASSWORD;
+// resolveWalletPassword returns the wallet password the operator supplied, or
+// the dev default when there is none. On mainnet it refuses the built-in dev
+// default: a real-money wallet fronted by an unauthenticated local gateway must
+// not ship with a public, hardcoded password.
+function resolveWalletPassword(supplied: string | undefined): string {
+	const password = supplied ?? DEFAULT_WALLET_PASSWORD;
 	const isMainnet = (process.env.PI402_NETWORK ?? "regtest") === "mainnet";
 	if (isMainnet && password === DEFAULT_WALLET_PASSWORD) {
 		throw new Error(
