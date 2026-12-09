@@ -171,12 +171,24 @@ Inside Pi:
 
 `/fund` is the quick path, since an invoice settles through a swap in seconds
 while an on-chain deposit needs a confirmation and an Ark round. Whatever you
-fund is the most the agent can ever spend.
+fund is the most that can be lost, so keep only a small balance in the wallet.
 
 `/send` is for you, not the agent. It quotes the payment, refuses anything over
 `PI402_MAX_SAT_PER_SEND` (25,000 sat by default, fee included), and asks for an
-explicit yes on the total before any sats move. The agent has no tool that
-sends, and a `/send` does not count against the daily buying cap.
+explicit yes on the total before any sats move. A `/send` does not count
+against the daily buying cap.
+
+pi-402 gives the agent no tool that sends, and the per-request and daily limits
+bound what the buyer loop pays for requests. Neither protects the wallet from
+the model itself: the model's tools run as your user and can read the wallet
+files. The seller you choose is trusted as much as any model provider. If the
+balance matters, run Pi in a container or under a separate OS user.
+
+The wallet password and mnemonic are removed from the Pi process's environment
+when the extension loads, so tools started later do not inherit them. That is
+not protection. A process running as your user can still read them from the Pi
+process (`ps eww` on macOS, `/proc/<pid>/environ` on Linux) and from wherever
+you set them, and it can read the seed file and the wallet database.
 
 ## Configure and use
 
