@@ -140,8 +140,8 @@ Wallet commands:
 seconds through an inbound swap. The wallet is an Ark wallet, so there are no
 channels to open, no inbound liquidity to source, and nothing to keep online.
 
-Whatever you fund is the ceiling on what the agent can ever spend, which is a
-more comfortable thing to hand an autonomous process than a card.
+Whatever you fund is the most that can be lost, so keep only a small balance in
+the wallet. See [What the limits protect](#what-the-limits-protect).
 
 ## The wallet
 
@@ -159,6 +159,20 @@ Two overrides exist. `PI402_WASM_DIR` points at a different WASM bundle than the
 bundled one, for example a fresh build from Wavelength. `PI402_WALLETD_GATEWAY`
 points at a native `waved` that is already running, and pi-402 then drives that
 daemon and loads no WASM.
+
+### What the limits protect
+
+The per-request and daily limits bound what the buyer loop pays for requests.
+They do not protect the wallet from the model itself: the model's tools run as
+your user and can read the wallet files. The seller you choose is trusted as
+much as any model provider. Keep only a small balance in the wallet, and run Pi
+in a container or under a separate OS user if the balance matters.
+
+The wallet password and mnemonic are removed from the Pi process's environment
+when the extension loads, so tools started later do not inherit them. That is
+not protection. A process running as your user can still read them from the Pi
+process (`ps eww` on macOS, `/proc/<pid>/environ` on Linux) and from wherever
+you set them, and it can read the seed file and the wallet database.
 
 ## Configuration
 

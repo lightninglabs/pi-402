@@ -157,8 +157,9 @@ export interface BudgetPolicy extends BuyerPolicy {
 
 // buildBudgetPolicy constructs the buyer policy from environment ceilings. The
 // policy is asserted before any wallet action, on the quoted total outflow
-// (invoice principal plus swap fee), so a runaway session cannot drain the
-// wallet.
+// (invoice principal plus swap fee), so the buyer loop never pays more than the
+// ceilings for requests. The ceilings bound that loop only. They do not guard
+// the wallet against anything else that runs as the same user.
 //
 // With a spentToday source, the ledger is read fresh on every assertion and
 // combined with the in-memory counter, so neither a restart nor a concurrent
