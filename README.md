@@ -135,6 +135,13 @@ Wallet commands:
 /receipts      show the payment ledger: count, all-time and today's sats
 ```
 
+A payment that leaves the wallet and then neither settles nor fails within two
+minutes may still settle later. pi-402 does not pay again for that model
+until the wallet reports what became of it, and Pi does not retry the turn.
+`/receipts` lists such payments and checks each with the wallet; one clears on
+its own once the wallet shows it settled or failed, and
+`/receipts forget <hash>` clears one by hand.
+
 `/fund` is the path to use. It mints a BOLT11 invoice that you pay from the
 [Wavelength](https://wavelength.money) app on your phone, and the sats land in
 seconds through an inbound swap. The wallet is an Ark wallet, so there are no

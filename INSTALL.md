@@ -166,12 +166,19 @@ Inside Pi:
 /balance        confirmed and pending balance
 /send <invoice> pay a Lightning invoice from the wallet, after you confirm
 /wallet         network, spendable, arriving and outgoing sats, and a next step
-/receipts       every payment made: count, all-time sats, and today's sats
+/receipts       every payment made: count, all-time sats, and today's sats,
+                plus any payment sent that has not settled or failed yet
 ```
 
 `/fund` is the quick path, since an invoice settles through a swap in seconds
 while an on-chain deposit needs a confirmation and an Ark round. Whatever you
 fund is the most the agent can ever spend.
+
+If a payment is sent and does not settle or fail within two minutes, pi-402
+stops paying for that model until the wallet reports what became of it, and
+says so instead of retrying. `/receipts` shows the payment and checks it with
+the wallet; it clears on its own once the wallet has an answer. After checking
+your wallet, `/receipts forget <hash>` clears it by hand.
 
 `/send` is for you, not the agent. It quotes the payment, refuses anything over
 `PI402_MAX_SAT_PER_SEND` (25,000 sat by default, fee included), and asks for an
@@ -210,7 +217,7 @@ policy declines the payment. Set the ceiling above the bundle price you expect.
 | `PI402_WALLET_DIR` | `$PI402_DATA_DIR/wallet` | Where the embedded wallet keeps its databases and `seed.txt` |
 | `PI402_DATA_DIR` | `~/.pi402` | Token cache, credential cache, receipt ledger and wallet |
 | `PI402_WASM_DIR` | `<package>/wasm` | Directory holding the WASM bundle, overriding the bundled copy |
-| `PI402_WALLETD_GATEWAY` | unset | Use a native `waved` at this gateway URL instead of the embedded wallet |
+| `PI402_WALLETD_GATEWAY` | unset | Use a native `waved` at this gateway URL (`http://` or `https://`) instead of the embedded wallet |
 | `PI402_ARK_SERVER` | regtest: `127.0.0.1:7070` | Ark operator address; other networks resolve it by name |
 | `PI402_SWAP_SERVER` | regtest: `127.0.0.1:8082` | Swap server address; other networks resolve it by name |
 | `PI402_ESPLORA_URL` | regtest: `http://127.0.0.1:3002` | Esplora API; other networks resolve it by name |

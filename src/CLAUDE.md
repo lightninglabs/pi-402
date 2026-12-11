@@ -24,6 +24,15 @@ model provider backed by an embedded Wavelength wallet.
 - `store.ts` — durable state under `PI402_DATA_DIR` (default `~/.pi402`):
   `FileTokenStore` (paid L402 tokens, atomic rewrite, 0600) and
   `FileReceiptLog` (append-only NDJSON spend ledger).
+- `pending.ts`: `PendingPayments` writes a send to the ledger as a pending
+  line before dispatch. One left without an outcome refuses new payments for
+  its seller and model (`PaymentPendingError`) until
+  `WalletService.lookupSend` reports it settled or failed; only the wallet
+  named on the line (`walletIdentity`) can end it as failed. Each send has
+  an attempt id, and outcomes name the attempt they end. An invoice whose
+  hash is already in the ledger is never sent again (`InvoiceReusedError`),
+  checked before and after writing the line. `/receipts` lists
+  such payments, and `/receipts forget <hash>` clears one by hand.
 - `commands.ts` — `/wallet`, `/fund`, `/deposit`, `/balance`, `/receipts`. Two
   funding paths: `/fund <sats>` returns a BOLT11 invoice (wallet `receive`,
   settled through an inbound swap in seconds), `/deposit` returns an on-chain
@@ -39,6 +48,11 @@ model provider backed by an embedded Wavelength wallet.
   never re-pay. Every settled payment appends a self-verifying receipt
   (`sha256(preimage) == payment_hash`) to the ledger; mock-mode spends never
   touch either file.
+- After `sendPrepared`, a failure other than the wallet marking the send failed
+  surfaces as `PaymentOutcomeUnknownError`. Its message avoids the phrases Pi's
+  turn retry matches, and the provider reports it word for word
+  (`paymentHold`), since the OpenAI SDK swaps a fetch error that mentions a
+  timeout for its own "Request timed out.".
 - The budget policy runs before any wallet action, and the wallet re-asserts the
   per-request ceiling on the *quoted total outflow* (invoice principal plus swap
   fee) after `prepareSend`, before dispatching `send`/`sendPrepared`. The daily

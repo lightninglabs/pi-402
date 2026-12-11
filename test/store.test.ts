@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,6 +7,7 @@ import {
 	FileCredentialStore,
 	FileReceiptLog,
 	FileTokenStore,
+	type PendingPaymentRecord,
 	type ReceiptRecord,
 	receiptPaidSat,
 } from "../src/store.ts";
@@ -386,4 +387,257 @@ test("receiptPaidSat keeps an explicit zero and falls back only when paidSat is 
 		);
 	}
 	assert.equal(receiptPaidSat(receipt({ paidSat: undefined, amountSat: 0 })), 0);
+});
+
+function pendingLine(overrides: Partial<PendingPaymentRecord> = {}): PendingPaymentRecord {
+	return {
+		status: "pending",
+		paymentHash: "aa".repeat(32),
+		attempt: "a1",
+		amountSat: 4000,
+		paidSat: 4004,
+		invoice: "lnbcrt40u1fake",
+		timestamp: "2026-07-10T01:00:00Z",
+		origin: "http://localhost:8404",
+		model: "zai-org/GLM-5.2",
+		pid: 1,
+		...overrides,
+	};
+}
+
+// A payment dispatched without a known outcome must count toward the day
+// after a restart, when the in-memory counter is gone and only the ledger is
+// left. It is not a receipt, so /receipts and the receipt list leave it out.
+test("a pending payment counts toward the day until its outcome is known", async () => {
+	const log = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	const now = new Date("2026-07-10T12:00:00Z");
+	await log.storePending(pendingLine());
+
+	assert.deepEqual(await log.readAll(), []);
+	const { open } = await log.readLedger();
+	assert.deepEqual(
+		open.map((p) => [p.record.paymentHash, p.forgotten, p.abandoned]),
+		[["aa".repeat(32), false, false]],
+	);
+	assert.equal(await log.spentTodaySat(now), 4004);
+});
+
+test("a receipt settles a pending payment and is counted once", async () => {
+	const log = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	const now = new Date("2026-07-10T12:00:00Z");
+	await log.storePending(pendingLine());
+	await log.store(receipt({ paidSat: 4004, timestamp: "2026-07-10T01:00:01Z" }));
+
+	const { receipts, open } = await log.readLedger();
+	assert.equal(receipts.length, 1);
+	assert.deepEqual(open, []);
+	assert.equal(await log.spentTodaySat(now), 4004);
+});
+
+test("a failure ends a pending payment and takes it off the day", async () => {
+	const log = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	const now = new Date("2026-07-10T12:00:00Z");
+	await log.storePending(pendingLine());
+	await log.storeOutcome({
+		status: "failed",
+		paymentHash: "aa".repeat(32),
+		attempt: "a1",
+		timestamp: "2026-07-10T01:01:00Z",
+	});
+
+	assert.deepEqual((await log.readLedger()).open, []);
+	assert.equal(await log.spentTodaySat(now), 0);
+});
+
+test("a forgotten payment stays counted and is marked", async () => {
+	const log = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	const now = new Date("2026-07-10T12:00:00Z");
+	await log.storePending(pendingLine());
+	await log.storeOutcome({
+		status: "forgotten",
+		paymentHash: "aa".repeat(32),
+		attempt: "a1",
+		timestamp: "2026-07-10T02:00:00Z",
+	});
+
+	const { open } = await log.readLedger();
+	assert.equal(open.length, 1);
+	assert.equal(open[0]?.forgotten, true);
+	assert.equal(await log.spentTodaySat(now), 4004);
+});
+
+test("a status the ledger does not know is skipped", async () => {
+	const path = join(await tempDir(), "receipts.ndjson");
+	const log = new FileReceiptLog(path);
+	await writeFile(path, '{"status":"later","paymentHash":"cc","paidSat":7,"timestamp":"2026-07-10T01:00:00Z"}\n');
+
+	assert.deepEqual(await log.readLedger(), { receipts: [], open: [] });
+	assert.equal(await log.spentTodaySat(new Date("2026-07-10T12:00:00Z")), 0);
+});
+
+// A crash mid-append leaves a last line without a newline. The next line must
+// not be joined onto it, or a pending payment would neither hold nor count.
+test("a line appended after a torn last line is kept", async () => {
+	const path = join(await tempDir(), "receipts.ndjson");
+	const log = new FileReceiptLog(path);
+	const now = new Date("2026-07-10T12:00:00Z");
+	await log.store(receipt({ paymentHash: "cd".repeat(32), timestamp: "2026-07-10T00:30:00Z" }));
+	await appendFile(path, '{"paymentHash":"ef');
+	await log.storePending(pendingLine());
+
+	const { receipts, open } = await log.readLedger();
+	assert.equal(receipts.length, 1);
+	assert.deepEqual(
+		open.map((p) => p.record.paymentHash),
+		["aa".repeat(32)],
+	);
+	assert.equal(await log.spentTodaySat(now), 8008);
+});
+
+// Two sessions can both find a stuck payment settled in the wallet and both
+// write its receipt. It is one payment, and counts once.
+test("a payment receipted from the wallet twice, or next to the buyer loop's receipt, counts once", async () => {
+	const now = new Date("2026-07-10T12:00:00Z");
+	const late = receipt({ timestamp: "2026-07-10T01:00:00Z", reconciled: true });
+
+	const twice = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	await twice.storePending(pendingLine());
+	await twice.store(late);
+	await twice.store(late);
+	assert.equal((await twice.readAll()).length, 1);
+	assert.equal(await twice.spentTodaySat(now), 4004);
+
+	const both = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	await both.storePending(pendingLine());
+	await both.store(late);
+	await both.store(receipt({ timestamp: "2026-07-10T01:00:02Z" }));
+	const kept = await both.readAll();
+	assert.equal(kept.length, 1);
+	assert.equal(kept[0]?.reconciled, undefined);
+	assert.equal(await both.spentTodaySat(now), 4004);
+});
+
+test("repeated pending lines for one payment are one open payment, counted once", async () => {
+	const log = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	await log.storePending(pendingLine());
+	await log.storePending(pendingLine({ timestamp: "2026-07-10T01:00:05Z" }));
+
+	assert.equal((await log.readLedger()).open.length, 1);
+	assert.equal(await log.spentTodaySat(new Date("2026-07-10T12:00:00Z")), 4004);
+});
+
+test("an abandoned payment stays open, counted, and marked", async () => {
+	const log = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	await log.storePending(pendingLine());
+	await log.storeOutcome({
+		status: "abandoned",
+		paymentHash: "aa".repeat(32),
+		attempt: "a1",
+		timestamp: "2026-07-10T01:02:00Z",
+	});
+
+	const { open } = await log.readLedger();
+	assert.deepEqual(
+		open.map((p) => [p.abandoned, p.forgotten]),
+		[[true, false]],
+	);
+	assert.equal(await log.spentTodaySat(new Date("2026-07-10T12:00:00Z")), 4004);
+});
+
+// The same invoice can be sent again. Each send is an attempt of its own,
+// and an outcome line ends or marks only the attempt it names.
+test("an outcome line touches only the attempt it names, not another send of the same invoice", async () => {
+	const log = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	const hash = "aa".repeat(32);
+	const at = (minute: number) => `2026-07-10T01:0${minute}:00Z`;
+	const view = async () => (await log.readLedger()).open.map((p) => [p.record.attempt, p.forgotten, p.abandoned]);
+
+	// A resend after the first was forgotten, or after another session
+	// abandoned it, is a new open payment.
+	await log.storePending(pendingLine({ attempt: "a1", timestamp: at(0) }));
+	await log.storeOutcome({ status: "forgotten", paymentHash: hash, attempt: "a1", timestamp: at(1) });
+	await log.storeOutcome({ status: "abandoned", paymentHash: hash, attempt: "a1", timestamp: at(1) });
+	await log.storePending(pendingLine({ attempt: "a2", timestamp: at(2) }));
+	assert.deepEqual(await view(), [
+		["a1", true, true],
+		["a2", false, false],
+	]);
+
+	// A late failure of the first send leaves the second open.
+	await log.storeOutcome({ status: "failed", paymentHash: hash, attempt: "a1", timestamp: at(3) });
+	await log.storeOutcome({ status: "failed", paymentHash: hash, attempt: "a1", timestamp: at(4) });
+	assert.deepEqual(await view(), [["a2", false, false]]);
+	assert.equal(await log.spentTodaySat(new Date("2026-07-10T12:00:00Z")), 4004);
+
+	// A repeat of a pending line already ended does not reopen it.
+	await log.storeOutcome({ status: "failed", paymentHash: hash, attempt: "a2", timestamp: at(5) });
+	await log.storePending(pendingLine({ attempt: "a2", timestamp: at(6) }));
+	assert.deepEqual(await view(), []);
+});
+
+// The buyer loop's receipt knows only the payment hash. It settles the send
+// just made, the newest open attempt for that hash.
+test("a receipt without an attempt ends the newest open attempt for its payment hash", async () => {
+	const log = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	await log.storePending(pendingLine({ attempt: "a1" }));
+	await log.storePending(pendingLine({ attempt: "a2" }));
+	await log.store(receipt({ timestamp: "2026-07-10T01:00:05Z" }));
+	assert.deepEqual(
+		(await log.readLedger()).open.map((p) => p.record.attempt),
+		["a1"],
+	);
+
+	// A reconciled receipt names its attempt.
+	await log.storePending(pendingLine({ attempt: "a3" }));
+	await log.store(receipt({ reconciled: true, attempt: "a1" }));
+	assert.deepEqual(
+		(await log.readLedger()).open.map((p) => p.record.attempt),
+		["a3"],
+	);
+});
+
+// A pending line written without an attempt id (none are, since every
+// writer sets one) still stands for a send of its own.
+test("pending lines without an attempt id are each a payment of their own", async () => {
+	const log = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	await log.storePending(pendingLine({ attempt: undefined }));
+	await log.storePending(pendingLine({ attempt: undefined, timestamp: "2026-07-10T01:00:05Z" }));
+	await log.storeOutcome({
+		status: "abandoned",
+		paymentHash: "aa".repeat(32),
+		timestamp: "2026-07-10T01:01:00Z",
+	} as never);
+
+	const { open } = await log.readLedger();
+	assert.deepEqual(
+		open.map((p) => [p.record.timestamp, p.abandoned]),
+		[
+			["2026-07-10T01:00:00Z", false],
+			["2026-07-10T01:00:05Z", true],
+		],
+	);
+	assert.equal(await log.spentTodaySat(new Date("2026-07-10T12:00:00Z")), 8008);
+});
+
+test("firstLineFor finds the oldest line of any kind for a payment hash", async () => {
+	const log = new FileReceiptLog(join(await tempDir(), "receipts.ndjson"));
+	assert.equal(await log.firstLineFor("aa".repeat(32)), undefined);
+
+	await log.store(receipt({ paymentHash: "bb".repeat(32) }));
+	await log.storeOutcome({
+		status: "forgotten",
+		paymentHash: "AA".repeat(32),
+		attempt: "a0",
+		timestamp: "2026-07-10T00:00:00Z",
+	});
+	await log.storePending(pendingLine({ attempt: "a1" }));
+	assert.deepEqual(await log.firstLineFor("aa".repeat(32)), {
+		status: "forgotten",
+		paymentHash: "AA".repeat(32),
+		attempt: "a0",
+		timestamp: "2026-07-10T00:00:00Z",
+	});
+	assert.equal((await log.firstLineFor("BB".repeat(32)))?.status, undefined);
+	assert.notEqual(await log.firstLineFor("bb".repeat(32)), undefined);
+	assert.equal(await log.firstLineFor("cc".repeat(32)), undefined);
 });

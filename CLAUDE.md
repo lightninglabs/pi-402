@@ -23,7 +23,11 @@ Ships as a single extension — Pi core is not modified.
 - `src/policy.ts` — budget policy (per-request and daily ceilings) over
   `@lightninglabs/aperture-core`; the daily counter seeds from the receipt ledger.
 - `src/store.ts` — durable state under `PI402_DATA_DIR` (default `~/.pi402`):
-  the paid-token cache and the append-only payment receipt ledger.
+  the paid-token cache and the append-only payment receipt ledger, which also
+  holds payments sent before their outcome is known.
+- `src/pending.ts`: `PendingPayments` records each send in the ledger before
+  dispatch, refuses a new payment for the same seller and model while one has
+  no outcome, and settles such payments against the wallet's send history.
 - `src/commands.ts` — `/wallet`, `/deposit`, `/fund`, `/balance`, `/receipts`
   slash commands.
 - `scripts/stage-wasm.sh` — copies a built Wavelength `bin/wasm` into `./wasm`
@@ -52,6 +56,13 @@ Ships as a single extension — Pi core is not modified.
   left to time out in the swap.
 - The L402 buyer loop retries exactly once after payment; the token cache
   prevents re-payment on retry.
+- Once a send is dispatched, any failure other than the wallet marking it
+  failed is `PaymentOutcomeUnknownError`, whose message Pi's turn retry does
+  not match. No new payment for the same seller and model starts until the
+  wallet reports what became of it (`pending.ts`).
+- Each invoice is sent at most once: a payment hash that already has a line
+  in the receipt ledger, from any session or wallet, is refused before
+  dispatch (`InvoiceReusedError`).
 - No API keys live in Pi — the proxy holds the model credential.
 
 ## Dependencies / status

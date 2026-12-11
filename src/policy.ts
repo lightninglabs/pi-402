@@ -212,19 +212,20 @@ export function buildBudgetPolicy(_pi: ExtensionAPI, spentTodaySource?: SpentTod
 				throw new Error(perPaymentLimitMessage(ctx.amountSat, perRequestCap));
 			}
 
-			// The in-memory counter carries in-flight amounts the ledger
-			// cannot see yet (and quotes for payments that later failed);
-			// the ledger carries settled spends from other sessions this
-			// counter never saw. Take the max: it is conservative under
+			// The in-memory counter holds amounts asserted but not yet
+			// written to the ledger (and quotes for payments that later
+			// failed); the ledger holds settled spends, and sends dispatched
+			// without a known outcome, from every session, including ones
+			// this counter never saw. Take the max: it is conservative under
 			// either gap. Units differ slightly, quoted face value in the
 			// counter vs fee-inclusive paidSat in the ledger, which also
 			// errs on the conservative side.
 			//
 			// The residual overshoot bound across sessions is the sum of
-			// all in-flight (asserted, not yet settled) amounts in OTHER
-			// processes, each bounded by their per-request cap; unsettled
-			// spends are invisible to this process until they reach the
-			// ledger.
+			// the amounts other processes have asserted but not yet
+			// dispatched, each bounded by their per-request cap: a send is
+			// written to the ledger just before it is dispatched, and until
+			// then this process cannot see it.
 			const effectiveSpent = Math.max(spentToday, ledgerToday);
 			if (effectiveSpent + ctx.amountSat > dailyCapSat) {
 				throw new Error(dailyLimitMessage(ctx.amountSat, effectiveSpent, dailyCapSat));
