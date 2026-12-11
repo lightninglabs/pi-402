@@ -10,6 +10,7 @@ import {
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import {
+	type CachedToken,
 	type ClientReceipt,
 	CredentialCache,
 	type CredentialStore,
@@ -23,7 +24,14 @@ import { estimateTokens } from "./bundle.ts";
 import type { ScopedInvoicePayer } from "./payer.ts";
 import type { PaymentScope } from "./pending.ts";
 import { mppIntents } from "./policy.ts";
-import { MAX_RESENDS, PurchasedMeanwhile, ResendLimitError, ScopePurchases, waitFor } from "./purchases.ts";
+import {
+	MAX_RESENDS,
+	PurchasedMeanwhile,
+	ResendLimitError,
+	ScopePurchases,
+	type Serving,
+	waitFor,
+} from "./purchases.ts";
 import type { ReceiptRecord } from "./store.ts";
 import { PaymentOutcomeUnknownError } from "./wallet.ts";
 
@@ -172,6 +180,11 @@ export function tokenRouteId(input: RequestInfo | URL, model: string): string {
 	return `${path}|${model}`;
 }
 
+// l402Authorization is the Authorization a cached L402 token is sent with.
+function l402Authorization(token: CachedToken): string {
+	return `L402 ${token.macaroonB64}:${token.preimageHex}`;
+}
+
 // originOf returns the origin of a URL, or the URL itself when it does not
 // parse, so a scope always has a stable seller key.
 function originOf(url: string): string {
@@ -266,6 +279,10 @@ export function makeStreamSimple(deps: StreamDeps) {
 			// out" for its own generic "Request timed out.", which Pi retries.
 			let paymentHold: Error | undefined;
 
+			// served is the bought token this call's response is serving,
+			// if any. It is ended when the stream ends, either way.
+			let served: Serving | undefined;
+
 			try {
 				// The receipt adapter stamps each settled payment with the
 				// model it bought inference for. It is built per call, so
@@ -299,6 +316,11 @@ export function makeStreamSimple(deps: StreamDeps) {
 				// request went out before a token was bought sends it again
 				// with that token instead of paying. The caches are wrapped
 				// so ScopePurchases learns when a bought token is stored.
+				// A response with a 2xx is serving the token it was sent
+				// with until its stream ends, and a stream that brought at
+				// least one chunk marks that token accepted; the claim
+				// refuses to pay again while the last token bought is new
+				// and was never accepted.
 				//
 				// With the session intent on, ScopePurchases is not used:
 				// a session deposit is kept in the SDK's session store, out
@@ -313,6 +335,7 @@ export function makeStreamSimple(deps: StreamDeps) {
 				let seen: number;
 				let release: (() => void) | undefined;
 				let bought: number | undefined;
+				let sentWith: number | undefined;
 				let presented: string | undefined;
 				let fetchSignal: AbortSignal | undefined;
 				// callSignal aborts when Pi aborts the call or the OpenAI
@@ -342,27 +365,41 @@ export function makeStreamSimple(deps: StreamDeps) {
 					},
 				};
 				// noteStored tells ScopePurchases the bought token's write
-				// is over, failed or not, so no call waits on it for good.
-				const noteStored = async (write: () => void | Promise<void>): Promise<void> => {
+				// starts, so a call that reads it before the write is over
+				// is credited to this purchase, and that the write is over,
+				// failed or not, so no call waits on it for good.
+				const noteStored = async (credential: string, write: () => void | Promise<void>): Promise<void> => {
+					if (bought !== undefined) {
+						purchases.storing(scope, bought, credential);
+					}
 					try {
 						await write();
 					} finally {
 						if (bought !== undefined) {
-							purchases.stored(scope, bought);
+							purchases.stored(scope, bought, credential);
 						}
 					}
 				};
+				// The reads note which purchase the token read came from, if
+				// it is the last one stored: a success is credited to that
+				// purchase only.
 				const tokens: TokenStore = {
-					get: (key) => tokenCache.get(key),
-					put: (key, token) => noteStored(() => tokenCache.put(key, token)),
+					get: async (key) => {
+						const token = await tokenCache.get(key);
+						sentWith = token ? purchases.sentWith(scope, l402Authorization(token)) : undefined;
+						return token;
+					},
+					put: (key, token) => noteStored(l402Authorization(token), () => tokenCache.put(key, token)),
 				};
 				const credentials: CredentialStore = {
 					get: async (key) => {
 						const credential = await credentialStore.get(key);
+						sentWith = credential ? purchases.sentWith(scope, credential.authorization) : undefined;
 						presented = credential?.authorization;
 						return credential;
 					},
-					put: (key, credential) => noteStored(() => inTurn(key, () => credentialStore.put(key, credential))),
+					put: (key, credential) =>
+						noteStored(credential.authorization, () => inTurn(key, () => credentialStore.put(key, credential))),
 					// The buyer loop deletes the credential a request was
 					// sent with when the request gets a 402. Another call
 					// may have stored a newer one since, and that one stays.
@@ -417,10 +454,17 @@ export function makeStreamSimple(deps: StreamDeps) {
 							for (;;) {
 								seen = purchases.view(scope);
 								try {
-									return await payingFetch(input, {
+									const response = await payingFetch(input, {
 										...init,
 										routeId: tokenRouteId(input, wireModel),
 									});
+									// The response was sent with the token
+									// this call bought, or else with the
+									// one read from the cache.
+									if (response.ok) {
+										served = purchases.serving(scope, bought ?? sentWith);
+									}
+									return response;
 								} catch (err) {
 									// Another call bought a token after
 									// this request went out, or this call
@@ -487,8 +531,10 @@ export function makeStreamSimple(deps: StreamDeps) {
 				const blocks = new BlockWriter(output, stream);
 
 				let sawUsage = false;
+				let sawChunk = false;
 				let cachedTokens = 0;
 				for await (const chunk of sse) {
+					sawChunk = true;
 					const choice = chunk.choices[0];
 					const delta = choice?.delta as OpenAiDelta | undefined;
 
@@ -542,6 +588,12 @@ export function makeStreamSimple(deps: StreamDeps) {
 				}
 
 				blocks.close();
+				// A stream counts as served once it brought at least one
+				// chunk, whether it then ran to its end or the user stopped
+				// it: the SDK ends the loop quietly on an abort either way,
+				// and a credential that serves one request is used up by
+				// then.
+				served?.end(sawChunk);
 
 				// The seller meters this same usage, so the bundle bar
 				// debits it here, for paid and reused credentials alike.
@@ -572,6 +624,7 @@ export function makeStreamSimple(deps: StreamDeps) {
 				});
 				stream.end();
 			} catch (error) {
+				served?.end(false);
 				end(accepted ? "no-usage" : "failed");
 				output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 				// The OpenAI SDK wraps transport-level throws (including

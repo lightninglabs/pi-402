@@ -85,7 +85,7 @@ receipt ledger, the stream translation).
 | `BlockWriter` (`provider.ts`) | Which content block is open, buffered tool-call argument text, the map from upstream tool-call index to content index. One instance per call. | The `AssistantMessage` lifetime; `makeStreamSimple` creates it. |
 | `buildBudgetPolicy` (`policy.ts`) | The per-request ceiling, the daily ceiling, the in-memory daily counter and its UTC day key. Also the scheme and intent selection (`paymentScheme`, `mppIntents`). | The ledger contents (`FileReceiptLog`), and the decision of when to ask (the paying `fetch` calls `assertAllowed`). |
 | `WalletInvoicePayer`, `MockInvoicePayer` (`payer.ts`) | Nothing mutable. Both implement `InvoicePayer.payInvoice`. | Any wallet state; the wallet payer forwards to `WalletService`, and records each send through `PendingPayments`. |
-| `ScopePurchases` (`purchases.ts`) | Which seller and model a call is buying for now, and for each the number of the last purchase and of the last one whose token was stored. One per provider. | The tokens themselves (`FileTokenStore`). |
+| `ScopePurchases` (`purchases.ts`) | Which seller and model a call is buying for now, and for each the number and Authorization of the last stored token and the last purchase: its number, when it was bought, how many responses sent with it are streaming, and whether one has brought a chunk and ended. One per provider. | The tokens themselves (`FileTokenStore`). |
 | `PendingPayments` (`pending.ts`) | Which sends this process is still waiting on, the check that refuses a payment while an earlier one for the same seller and model has no outcome, and settling such a payment against the wallet's send history. | The ledger lines themselves (`FileReceiptLog`). |
 | `WalletService` (`wallet.ts`) | The backend choice (embedded or sidecar), the `ready` and `runtimeExited` flags, wallet creation and unlock, seed backup file, the quote-then-send sequence, the preimage wait. | Keys, swaps, and the Ark and Lightning protocols: those are Wavelength. |
 | `FileTokenStore`, `FileCredentialStore` (`store.ts`) | `tokens.json` and `credentials.json`: contents, permissions, merge-on-write, quarantine of corrupt files. | Cache keys and expiry values: the buyer loop chooses them. |
@@ -348,6 +348,33 @@ flowchart TD
    credential is stored, then the request is retried once. The receipt is
    therefore on disk even if the retry throws. Whatever the retry returns goes
    to the caller, including a second 402.
+
+### Tokens the seller has not accepted
+
+The buyer loop pays at most once per call, but it cannot tell a used-up
+bundle from a token the seller never served. The provider keeps that apart
+per seller and model in `ScopePurchases`:
+
+- A token is accepted once a response sent with it has brought at least
+  one chunk and then ended, or was stopped by the user. A response with no
+  chunk, ended or stopped, does not count (the OpenAI SDK ends the stream
+  quietly on an abort, so the end alone is not enough). The
+  token a response was sent with is the one the call bought, or else the
+  token the call read from the cache, if it is the last one stored. From the 2xx
+  until the stream ends, the token counts as being served.
+- When a request gets a 402 and the last token bought for its seller and
+  model was never accepted, is not being served, and is less than
+  `REFUSED_TOKEN_HOLD_MS` (10 minutes) old, the per-call policy throws
+  `SellerRefusedTokenError` instead of paying. Its message names no amount
+  and avoids Pi's retry phrases, so Pi does not restart the turn.
+- A 402 on a token that is still being served is paid as usual: a
+  single-use credential, or a bundle that runs out, is refused for a second
+  request while the first response is still streaming.
+- After the hold, one more payment can be made, and the hold starts again
+  from it. The state is in memory, so a new session or a restart of Pi
+  clears it.
+- A token that was accepted is paid for again as usual when the seller asks,
+  as it does when a bundle runs out.
 
 ### MPP charge and session handling
 
@@ -690,7 +717,7 @@ sharing the data directory.
 | Each `streamSimple` call (async IIFE) | Its own `output`, `BlockWriter`, OpenAI client and paying `fetch`. | No shared mutable state except through the shared objects below. |
 | Shared `tokenCache` (one per provider) | `tokens.json` through `FileTokenStore`. | Each call reads and writes fresh; no in-process cache. |
 | Shared `credentialStore` and its write queue (one per provider) | `credentials.json` through `FileCredentialStore`, or an in-memory `CredentialCache`. | Puts and drops for one cache key run one at a time; a drop removes the credential only if it is still the one its request sent. A call waiting for its turn ends on abort. |
-| Shared `ScopePurchases` (one per provider) | The call buying for each seller and model, the number of the last purchase, and the number of the last stored token. | A claim is taken with no `await` between the check and the write, and held until the paying `fetch` returns. |
+| Shared `ScopePurchases` (one per provider) | The call buying for each seller and model, the last purchase and its state, and the number and Authorization of the last stored token and of the last one being written. | A claim is taken with no `await` between the check and the write, and held until the paying `fetch` returns. |
 | Shared policy closure | `spentToday`, `currentDay`. | Updated only in the synchronous tail of `assertAllowed`. |
 | `WalletService` | `ready`, `runtimeExited`, `call`, `gateway`. | `startAndUnlock` is called once from `session_start`. A second call returns early when `ready`; it is not guarded against overlapping calls while starting. |
 | Preimage wait | One `setTimeout` per wait, cleared in `finally`. | The timer sets `timedOut` and closes the subscription; it posts no other message. |
