@@ -205,13 +205,18 @@ stateDiagram-v2
 
 In both backends the create path is entered only when `isWalletMissingError`
 matches. A wrong password or an unreachable daemon rethrows, so it cannot cause
-a second wallet to be created. In the embedded backend, `createEmbeddedWallet`
-either restores `PI402_WALLET_MNEMONIC` (with `RecoverState` and
-`RecoveryWindow` set to `WALLET_RECOVERY_WINDOW`, 100) or generates a seed and
-writes it once to `seed.txt` under the wallet directory. Generation is refused
-on mainnet unless allowed explicitly, and refused when a stale `seed.txt`
+a second wallet to be created. In the sidecar backend, `createWallet` first
+reads the daemon's network from `/v1/daemon/get-info` and refuses if it is
+missing or differs from a `PI402_NETWORK` that is set; the default-password
+and mainnet seed checks then use that network. It then either restores
+`PI402_WALLET_MNEMONIC` (with `RecoverState` and `RecoveryWindow` set to
+`WALLET_RECOVERY_WINDOW`, 100) or generates a seed and writes it once to
+`seed.txt` under the wallet directory. Generation is refused on mainnet
+unless allowed explicitly, and refused when a stale `seed.txt`
 already exists. If the seed file write fails after the wallet was created, the
-thrown error tells the operator to delete the still-empty wallet directory.
+thrown error tells the operator to delete the still-empty wallet: the wallet
+directory, or in the sidecar backend the wallet of the `waved` behind the
+gateway.
 
 `noteRuntimeExit` is the only transition out of `Ready`. It is called when the
 embedded Go runtime stops. After it, `requireCall` throws on every call, so

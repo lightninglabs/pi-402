@@ -235,7 +235,7 @@ export class WalletService {
 					if (!isWalletMissingError(err)) {
 						throw err;
 					}
-					await this.rest("/v1/wallet/create", { wallet_password: passwordB64 });
+					await this.createWallet(passwordB64);
 				}
 			}
 			this.ready = true;
@@ -262,7 +262,7 @@ export class WalletService {
 			if (!isWalletMissingError(err)) {
 				throw err;
 			}
-			await this.createEmbeddedWallet(passwordB64);
+			await this.createWallet(passwordB64);
 		}
 
 		// Unlocking returns before the daemon has finished standing up the
@@ -277,17 +277,82 @@ export class WalletService {
 		this.ready = true;
 	}
 
-	// createEmbeddedWallet makes the wallet on first run, restoring a seed the
-	// operator supplied or generating one and writing it down.
+	// createWallet makes the wallet on first run, on either backend,
+	// restoring a seed the operator supplied or generating one and writing it
+	// down.
 	//
 	// Generating a seed and discarding it is the one outcome not on offer.
 	// The wallet's database is the only record of a generated key, so losing
 	// the data directory would take the funds with it, and nothing would have
 	// warned anyone that was possible.
-	private async createEmbeddedWallet(passwordB64: string): Promise<void> {
-		const call = this.requireCall();
-		const mnemonic = restoreMnemonic();
+	private async createWallet(passwordB64: string): Promise<void> {
+		// The password and seed rules follow the network the wallet is made
+		// on. For a sidecar that is the daemon's, which PI402_NETWORK may not
+		// name, so it is asked.
+		const network = this.gateway ? await this.sidecarNetwork() : configuredNetwork();
+		resolveWalletPassword(network);
 
+		const mnemonic = restoreMnemonic();
+		if (mnemonic.length === 0) {
+			assertSeedIsSafeToGenerate(network);
+			assertNoStaleSeedFile();
+		}
+
+		const generated = this.gateway
+			? await this.createSidecarWallet(passwordB64, mnemonic)
+			: await this.createEmbeddedWallet(passwordB64, mnemonic);
+
+		// A restored wallet's seed is already in the operator's hands, so
+		// writing a second copy would add an exposure and no safety.
+		if (mnemonic.length > 0) {
+			return;
+		}
+		try {
+			writeSeedFile(generated);
+		} catch (err) {
+			// The wallet now exists in the daemon's database with a seed
+			// that was never recorded, and the next start would unlock it
+			// without noticing anything wrong. Name that state exactly and
+			// say how to leave it, because the recovery is only safe at this
+			// instant: the wallet is still empty, so deleting it loses
+			// nothing, whereas once it is funded the database is the only
+			// key to the funds.
+			const detail = err instanceof Error ? err.message : String(err);
+			const wallet = this.gateway
+				? `delete the wallet of the waved behind ${this.gateway}`
+				: `delete the wallet directory at ${walletDataDir()}`;
+			throw new Error(
+				"the wallet was just created but its seed backup could " +
+					`not be written (${detail}); the new wallet has no ` +
+					`seed backup, so ${wallet} and start again. Deleting ` +
+					"it is only safe right now, while the wallet is still empty.",
+				{ cause: err },
+			);
+		}
+	}
+
+	// sidecarNetwork asks the daemon behind the gateway which network it runs
+	// on. It refuses when the answer is missing, or differs from a
+	// PI402_NETWORK that is set.
+	private async sidecarNetwork(): Promise<string> {
+		const info = await this.rest("/v1/daemon/get-info", {});
+		const network = typeof info?.network === "string" ? info.network : "";
+		if (network === "") {
+			throw new Error(`refusing to create a wallet: the waved behind ${this.gateway} did not report its network`);
+		}
+		const configured = process.env.PI402_NETWORK;
+		if (configured && configured !== network) {
+			throw new Error(
+				`refusing to create a wallet: PI402_NETWORK is ${configured} but the waved behind ` +
+					`${this.gateway} runs on ${network}`,
+			);
+		}
+		return network;
+	}
+
+	// createEmbeddedWallet creates the wallet through the WASM bridge and
+	// returns the seed words it reports.
+	private async createEmbeddedWallet(passwordB64: string, mnemonic: string[]): Promise<unknown> {
 		const req: Record<string, unknown> = { WalletPassword: passwordB64 };
 		if (mnemonic.length > 0) {
 			req.Mnemonic = mnemonic;
@@ -298,37 +363,23 @@ export class WalletService {
 			// triggers a scan.
 			req.RecoverState = true;
 			req.RecoveryWindow = WALLET_RECOVERY_WINDOW;
-		} else {
-			assertSeedIsSafeToGenerate();
-			assertNoStaleSeedFile();
 		}
+		const created = await this.requireCall()("createWallet", req);
+		return created?.Mnemonic;
+	}
 
-		const created = await call("createWallet", req);
-
-		// A restored wallet's seed is already in the operator's hands, so
-		// writing a second copy would add an exposure and no safety.
-		if (mnemonic.length === 0) {
-			try {
-				writeSeedFile(created?.Mnemonic);
-			} catch (err) {
-				// The wallet now exists in the daemon's database with a seed
-				// that was never recorded, and the next start would unlock it
-				// without noticing anything wrong. Name that state exactly and
-				// say how to leave it, because the recovery is only safe at
-				// this instant: the wallet is still empty, so deleting it
-				// loses nothing, whereas once it is funded the directory is
-				// the only key to the funds.
-				const detail = err instanceof Error ? err.message : String(err);
-				throw new Error(
-					"the wallet was just created but its seed backup could " +
-						`not be written (${detail}); the new wallet has no ` +
-						"seed backup, so delete the wallet directory at " +
-						`${walletDataDir()} and start again. Deleting it is ` +
-						"only safe right now, while the wallet is still empty.",
-					{ cause: err },
-				);
-			}
+	// createSidecarWallet creates the wallet through the gateway, with the
+	// same request in the gateway's snake_case, and returns the seed words it
+	// reports.
+	private async createSidecarWallet(passwordB64: string, mnemonic: string[]): Promise<unknown> {
+		const req: Record<string, unknown> = { wallet_password: passwordB64 };
+		if (mnemonic.length > 0) {
+			req.mnemonic = mnemonic;
+			req.recover_state = true;
+			req.recovery_window = WALLET_RECOVERY_WINDOW;
 		}
+		const created = await this.rest("/v1/wallet/create", req);
+		return created?.mnemonic;
 	}
 
 	// awaitWalletReady polls until the embedded daemon reports its wallet
@@ -1154,8 +1205,8 @@ function restoreMnemonic(): string[] {
 // what it is being asked to do.
 //
 // Exported for tests.
-export function assertSeedIsSafeToGenerate(): void {
-	const isMainnet = (process.env.PI402_NETWORK ?? "regtest") === "mainnet";
+export function assertSeedIsSafeToGenerate(network = configuredNetwork()): void {
+	const isMainnet = network === "mainnet";
 	if (!isMainnet || envFlag("PI402_ALLOW_PLAINTEXT_SEED") === true) {
 		return;
 	}
@@ -1232,12 +1283,17 @@ function envFlag(name: string): boolean | undefined {
 	return raw === "1" || raw.toLowerCase() === "true";
 }
 
+// configuredNetwork is the network PI402_NETWORK names, regtest when unset.
+function configuredNetwork(): string {
+	return process.env.PI402_NETWORK ?? "regtest";
+}
+
 // resolveWalletPassword returns the wallet password from the environment. On
-// mainnet it refuses the built-in dev default: a real-money wallet fronted by an
-// unauthenticated local gateway must not ship with a public, hardcoded password.
-function resolveWalletPassword(): string {
+// mainnet it refuses the built-in dev default: a real-money wallet must not
+// use a public, hardcoded password.
+function resolveWalletPassword(network = configuredNetwork()): string {
 	const password = process.env.PI402_WALLET_PASSWORD ?? DEFAULT_WALLET_PASSWORD;
-	const isMainnet = (process.env.PI402_NETWORK ?? "regtest") === "mainnet";
+	const isMainnet = network === "mainnet";
 	if (isMainnet && password === DEFAULT_WALLET_PASSWORD) {
 		throw new Error(
 			"refusing to start a mainnet wallet with the default password; set PI402_WALLET_PASSWORD to a strong secret",

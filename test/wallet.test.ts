@@ -60,12 +60,14 @@ function useGateway(wallet: WalletService, url: string): void {
 function gatewayStub(routes: Record<string, () => { status: number; body: unknown }>) {
 	const calls: string[] = [];
 	const macaroons: Array<string | null> = [];
+	const bodies: Record<string, any> = {};
 	const original = globalThis.fetch;
 
 	globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
 		const path = new URL(typeof url === "string" ? url : url instanceof URL ? url.href : url.url).pathname;
 		calls.push(path);
 		macaroons.push(new Headers(init?.headers).get("macaroon"));
+		bodies[path] = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
 		const handler = routes[path];
 		if (!handler) {
 			throw new Error(`unexpected call to ${path}`);
@@ -80,6 +82,7 @@ function gatewayStub(routes: Record<string, () => { status: number; body: unknow
 	return {
 		calls,
 		macaroons,
+		bodies,
 		restore: () => {
 			globalThis.fetch = original;
 		},
@@ -104,29 +107,222 @@ const notReady = () => ({
 	},
 });
 
+// noWalletYet answers unlock the way waved does before any wallet exists.
+const noWalletYet = () => ({
+	status: 400,
+	body: {
+		code: 9,
+		message: "unlock wallet: rpc error: code = FailedPrecondition desc = wallet is not locked (state=none)",
+	},
+});
+
+// daemonOn answers get-info as a waved on the given network.
+const daemonOn = (network: string) => () => ({
+	status: 200,
+	body: { version: "0.0.0-test", network, wallet_state: "WALLET_STATE_NONE" },
+});
+
+const SEED_WORDS = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract"];
+
 test("startAndUnlock creates the wallet when the status probe reports none exists", async () => {
 	// The first run of a fresh sidecar fails the status probe outright rather
 	// than answering "not created". Treating that as fatal aborts the whole
 	// session before the create path is ever reached, which is exactly the
 	// state create exists to resolve.
+	const env = await walletDirEnv();
 	const stub = gatewayStub({
 		"/v1/wallet/status": notReady,
-		"/v1/wallet/unlock": () => ({
-			status: 400,
-			body: {
-				code: 9,
-				message: "unlock wallet: rpc error: code = FailedPrecondition desc = wallet is not locked (state=none)",
-			},
-		}),
-		"/v1/wallet/create": () => ({ status: 200, body: { identity_pubkey: "02aa" } }),
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("regtest"),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: SEED_WORDS, identity_pubkey: "02aa" } }),
 	});
 
 	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
 	try {
 		await new WalletService().startAndUnlock();
-		assert.deepEqual(stub.calls, ["/v1/wallet/status", "/v1/wallet/unlock", "/v1/wallet/create"]);
+		assert.deepEqual(stub.calls, [
+			"/v1/wallet/status",
+			"/v1/wallet/unlock",
+			"/v1/daemon/get-info",
+			"/v1/wallet/create",
+		]);
 	} finally {
 		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a sidecar create writes the generated seed beside the wallet", async () => {
+	const env = await walletDirEnv();
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("regtest"),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: SEED_WORDS, identity_pubkey: "02aa" } }),
+	});
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await new WalletService().startAndUnlock();
+
+		// Generating sends no restore fields.
+		assert.deepEqual(Object.keys(stub.bodies["/v1/wallet/create"]), ["wallet_password"]);
+
+		const seedPath = join(env.dir, "seed.txt");
+		assert.equal(await readFile(seedPath, "utf8"), `${SEED_WORDS.join(" ")}\n`);
+		assert.equal((await stat(seedPath)).mode & 0o777, 0o600, "the seed file must be owner-only");
+	} finally {
+		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a sidecar create restores a supplied mnemonic and writes no seed file", async () => {
+	const env = await walletDirEnv();
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("regtest"),
+		// waved echoes a restored mnemonic back.
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: ["alpha", "beta"], recovery_ran: true } }),
+	});
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await withEnv("PI402_WALLET_MNEMONIC", " alpha\tbeta ", async () => {
+			await new WalletService().startAndUnlock();
+		});
+
+		const req = stub.bodies["/v1/wallet/create"];
+		assert.deepEqual(req.mnemonic, ["alpha", "beta"]);
+		assert.equal(req.recover_state, true);
+		assert.equal(req.recovery_window, 100);
+		assert.ok(!existsSync(join(env.dir, "seed.txt")), "a restore must not write a seed file");
+	} finally {
+		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a sidecar create runs the seed guards before creating anything", async () => {
+	const env = await walletDirEnv();
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("regtest"),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: SEED_WORDS } }),
+	});
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await writeFile(join(env.dir, "seed.txt"), "old words from an earlier wallet\n", { mode: 0o600 });
+		await assert.rejects(() => new WalletService().startAndUnlock(), /seed file already exists/);
+
+		assert.ok(!stub.calls.includes("/v1/wallet/create"), "must not have created a wallet");
+	} finally {
+		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a sidecar create follows the daemon's network, not a PI402_NETWORK left unset", async () => {
+	const env = await walletDirEnv();
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("mainnet"),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: SEED_WORDS } }),
+	});
+	const savedNetwork = process.env.PI402_NETWORK;
+	delete process.env.PI402_NETWORK;
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		// The default password passes the first check, which only knows the
+		// regtest default, and is refused once the daemon says mainnet.
+		await assert.rejects(() => new WalletService().startAndUnlock(), /default password/);
+
+		await withEnv("PI402_WALLET_PASSWORD", "test-only-not-a-real-password", async () => {
+			await assert.rejects(() => new WalletService().startAndUnlock(), /refusing to generate a mainnet wallet seed/);
+		});
+		assert.ok(!stub.calls.includes("/v1/wallet/create"), "must not have created a wallet");
+		assert.ok(!existsSync(join(env.dir, "seed.txt")), "no plaintext seed without the opt-in");
+
+		// With the opt-in, the mainnet seed is generated and written.
+		await withEnv("PI402_WALLET_PASSWORD", "test-only-not-a-real-password", () =>
+			withEnv("PI402_ALLOW_PLAINTEXT_SEED", "1", () => new WalletService().startAndUnlock()),
+		);
+		assert.equal(await readFile(join(env.dir, "seed.txt"), "utf8"), `${SEED_WORDS.join(" ")}\n`);
+	} finally {
+		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+		if (savedNetwork !== undefined) {
+			process.env.PI402_NETWORK = savedNetwork;
+		}
+	}
+});
+
+test("a sidecar create refuses a network it cannot read or that disagrees with PI402_NETWORK", async () => {
+	const env = await walletDirEnv();
+	let info: () => { status: number; body: unknown } = daemonOn("signet");
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": () => info(),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: SEED_WORDS } }),
+	});
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await withEnv("PI402_NETWORK", "regtest", async () => {
+			await assert.rejects(
+				() => new WalletService().startAndUnlock(),
+				/PI402_NETWORK is regtest but the waved behind http:\/\/localhost:10041 runs on signet/,
+			);
+		});
+
+		info = () => ({ status: 200, body: { version: "0.0.0-test" } });
+		await assert.rejects(() => new WalletService().startAndUnlock(), /did not report its network/);
+
+		info = () => ({ status: 500, body: { code: 7, message: "permission denied" } });
+		await assert.rejects(() => new WalletService().startAndUnlock(), /permission denied/);
+
+		assert.ok(!stub.calls.includes("/v1/wallet/create"), "must not have created a wallet");
+	} finally {
+		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a sidecar create that returns no seed words names the gateway's wallet to delete", async () => {
+	const env = await walletDirEnv();
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("regtest"),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: [], identity_pubkey: "02aa" } }),
+	});
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await assert.rejects(
+			() => new WalletService().startAndUnlock(),
+			(err: Error) => {
+				assert.match(err.message, /no seed backup/);
+				assert.match(err.message, /delete the wallet of the waved behind http:\/\/localhost:10041/);
+				return true;
+			},
+		);
+		assert.ok(!existsSync(join(env.dir, "seed.txt")), "no seed file must be left behind");
+	} finally {
+		stub.restore();
+		env.restore();
 		delete process.env.PI402_WALLETD_GATEWAY;
 	}
 });

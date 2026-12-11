@@ -170,7 +170,8 @@ daemon and loads no WASM. `PI402_WALLETD_MACAROON_PATH` and
 trust. Plain `http://` is only accepted for a gateway on this machine. waved's
 gateway serves plain HTTP, so `https://` needs a TLS proxy in front of it, and
 `PI402_WALLETD_TLS_CERT` is that proxy's certificate or its CA, not waved's
-gRPC `tls.cert`.
+gRPC `tls.cert`. A wallet pi-402 creates on that daemon gets the same seed
+handling as the embedded one.
 
 ## Configuration
 
@@ -181,7 +182,7 @@ gRPC `tls.cert`.
 | `PI402_DAILY_CAP_SAT` | `100000` | Daily spend ceiling, seeded from the receipt ledger on restart |
 | `PI402_PAYMENT_SCHEME` | `auto` | `auto` takes a Payment offer when the seller makes one, else L402; `l402` forces the L402 door |
 | `PI402_MPP_INTENTS` | `charge` | Comma-separated Payment intents to accept. Sessions need a return-invoice minter, which the swap-backed wallet cannot supply yet, so asking for `session` here throws. |
-| `PI402_NETWORK` | `regtest` | Network the wallet runs on, for example `signet` or `mainnet` |
+| `PI402_NETWORK` | `regtest` | Network the wallet runs on, for example `signet` or `mainnet`. With `waved`, a value set here is checked against waved's network before pi-402 creates a wallet |
 | `PI402_WALLET_PASSWORD` | dev default | Wallet password; mainnet refuses the default |
 | `PI402_WALLET_MNEMONIC` | unset | Seed words to restore on first run instead of generating a wallet |
 | `PI402_ALLOW_PLAINTEXT_SEED` | unset | `1` lets a new mainnet wallet write a plaintext `seed.txt` |

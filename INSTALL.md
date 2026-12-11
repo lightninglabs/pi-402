@@ -143,6 +143,13 @@ serves plain HTTP, so `https://` needs a TLS proxy in front of it, and
 not waved's gRPC `tls.cert`. pi-402 will not start if either file cannot be
 read.
 
+If that daemon has no wallet yet, pi-402 creates it the same way as the
+embedded one: it restores `PI402_WALLET_MNEMONIC`, or writes the generated
+words to `seed.txt` under `PI402_WALLET_DIR`. Before it creates one, it asks
+waved for its network and applies the mainnet rules below to that network,
+even when `PI402_NETWORK` is unset. If `PI402_NETWORK` names a different
+network, or waved does not report one, no wallet is created.
+
 ### Choosing a network
 
 `PI402_NETWORK` selects the network and defaults to `regtest`, which is for the
@@ -219,7 +226,7 @@ policy declines the payment. Set the ceiling above the bundle price you expect.
 | `PI402_DAILY_CAP_SAT` | `100000` | Daily spend ceiling, seeded from the receipt ledger on restart |
 | `PI402_PAYMENT_SCHEME` | `auto` | `auto` takes a Payment offer when the seller makes one and falls back to L402; `l402` pins L402 |
 | `PI402_MPP_INTENTS` | `charge` | Payment intents to accept. `session` is refused, since the swap-backed wallet cannot mint the refund invoice it needs |
-| `PI402_NETWORK` | `regtest` | Network the embedded wallet runs on (`signet`, `mainnet`, and so on) |
+| `PI402_NETWORK` | `regtest` | Network the embedded wallet runs on (`signet`, `mainnet`, and so on). With `waved`, a value set here is checked against waved's network before pi-402 creates a wallet |
 | `PI402_WALLET_PASSWORD` | dev default | Wallet password; required on mainnet |
 | `PI402_WALLET_MNEMONIC` | unset | Seed words to restore on first run instead of generating a wallet |
 | `PI402_ALLOW_PLAINTEXT_SEED` | unset | Set to `1` to let a new mainnet wallet write a plaintext `seed.txt` |
