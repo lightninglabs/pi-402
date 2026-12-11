@@ -173,6 +173,13 @@ Inside Pi:
 while an on-chain deposit needs a confirmation and an Ark round. Whatever you
 fund is the most the agent can ever spend.
 
+The round that boards a deposit costs an operator fee: a few hundred sat on
+signet, more on mainnet when on-chain fees are high. The embedded wallet
+refuses a round that costs more than `PI402_MAX_OPERATOR_FEE_SAT` (2,000 sat by
+default), and the deposit then stays on chain. Raise the cap before depositing
+while fees are high. A native `waved` uses its own `maxoperatorfeesat` setting
+instead.
+
 `/send` is for you, not the agent. It quotes the payment, refuses anything over
 `PI402_MAX_SAT_PER_SEND` (25,000 sat by default, fee included), and asks for an
 explicit yes on the total before any sats move. The agent has no tool that
@@ -201,6 +208,7 @@ policy declines the payment. Set the ceiling above the bundle price you expect.
 | `L402_PROXY_URL` | `http://localhost:8402` | Base URL of the L402 proxy, including the API prefix |
 | `PI402_MAX_SAT_PER_REQUEST` | `1000` | Per-request spend ceiling, checked on the quoted total outflow |
 | `PI402_DAILY_CAP_SAT` | `100000` | Daily spend ceiling, seeded from the receipt ledger on restart |
+| `PI402_MAX_OPERATOR_FEE_SAT` | `2000` | Most the embedded wallet pays the Ark operator for one round, such as boarding a deposit |
 | `PI402_PAYMENT_SCHEME` | `auto` | `auto` takes a Payment offer when the seller makes one and falls back to L402; `l402` pins L402 |
 | `PI402_MPP_INTENTS` | `charge` | Payment intents to accept. `session` is refused, since the swap-backed wallet cannot mint the refund invoice it needs |
 | `PI402_NETWORK` | `regtest` | Network the embedded wallet runs on (`signet`, `mainnet`, and so on) |
@@ -273,5 +281,11 @@ If the extension loads but the wallet cannot start, Pi keeps running and prints
   `"type": "module"` package without a `package.json` of its own. Re-run
   `scripts/stage-wasm.sh`, or add a `package.json` containing
   `{"type":"commonjs"}` to the bundle directory.
+- `PI402_MAX_OPERATOR_FEE_SAT must be a positive whole number of sats`: set it
+  to a whole number such as `5000`, or unset it for the default.
+- A deposit still shown as on the way long after it confirmed: the round
+  may have cost more than `PI402_MAX_OPERATOR_FEE_SAT`. Raise it and restart
+  Pi, which tries the deposit again. `PI402_DEBUG_LEVEL=info` logs the fee
+  the wallet refused.
 - A payment declined with "out of budget": the message names the limit it hit,
   `PI402_MAX_SAT_PER_REQUEST` or `PI402_DAILY_CAP_SAT`. Raise it and restart Pi.

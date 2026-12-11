@@ -167,6 +167,7 @@ daemon and loads no WASM.
 | `L402_PROXY_URL` | `http://localhost:8402` | Base URL of the L402 proxy fronting the model, including the API prefix (for aperture, `/v1`) |
 | `PI402_MAX_SAT_PER_REQUEST` | `1000` | Per-request spend ceiling, checked on the quoted total outflow |
 | `PI402_DAILY_CAP_SAT` | `100000` | Daily spend ceiling, seeded from the receipt ledger on restart |
+| `PI402_MAX_OPERATOR_FEE_SAT` | `2000` | Most the embedded wallet pays the Ark operator for one round, such as boarding a deposit. A native `waved` uses its own `maxoperatorfeesat` |
 | `PI402_PAYMENT_SCHEME` | `auto` | `auto` takes a Payment offer when the seller makes one, else L402; `l402` forces the L402 door |
 | `PI402_MPP_INTENTS` | `charge` | Comma-separated Payment intents to accept. Sessions need a return-invoice minter, which the swap-backed wallet cannot supply yet, so asking for `session` here throws. |
 | `PI402_NETWORK` | `regtest` | Network the wallet runs on, for example `signet` or `mainnet` |
