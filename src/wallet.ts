@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import nodeFs, { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import type { IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
+import { Readable } from "node:stream";
 import { formatSat } from "./format.ts";
 import { maxSatPerRequest, maxSatPerSend, perPaymentLimitMessage, unknownFeeLimitMessage } from "./policy.ts";
 import { dataDir } from "./store.ts";
@@ -148,12 +151,22 @@ const WALLET_READY_POLL_MS = 200;
 // extension generated has no history to look for.
 const WALLET_RECOVERY_WINDOW = 100;
 
+// GATEWAY_TIMEOUT_MS is how long a pinned gateway connection may go without
+// sending anything before it is dropped. It matches the five minutes fetch
+// waits for headers and between body chunks.
+const GATEWAY_TIMEOUT_MS = 300_000;
+
 // WalletService exposes the operations the extension needs: paying an L402
 // invoice, reading the balance, and producing a boarding address for
 // deposits.
 export class WalletService {
 	private ready = false;
 	private gateway: string | undefined;
+	private gatewayAccess: GatewayAccess | undefined;
+
+	// gatewayTimeoutMs bounds how long a pinned gateway connection may stay
+	// silent, as fetch's own timeouts do for the other path.
+	private gatewayTimeoutMs = GATEWAY_TIMEOUT_MS;
 	private call: WavewalletdkCall | undefined;
 
 	// runtimeExited flips when the embedded Go runtime stops running. The
@@ -180,12 +193,14 @@ export class WalletService {
 
 		const password = resolveWalletPassword();
 
-		this.gateway = process.env.PI402_WALLETD_GATEWAY;
-		if (this.gateway && !parseGateway(this.gateway)) {
-			throw new Error(
-				"pi-402: PI402_WALLETD_GATEWAY must be an http:// or https:// URL, for example http://localhost:10031.",
-			);
-		}
+		// The gateway is only kept once its settings are accepted, so a
+		// refused one is never called later, with or without them.
+		this.gateway = undefined;
+		this.gatewayAccess = undefined;
+		const gateway = process.env.PI402_WALLETD_GATEWAY;
+		const access = gateway ? gatewayAccessFromEnv(gateway) : undefined;
+		this.gateway = gateway;
+		this.gatewayAccess = access;
 		if (this.gateway) {
 			// Sidecar mode: the daemon is already running. Only unlock (or
 			// create, on the very first run) when the wallet is not already
@@ -616,12 +631,7 @@ export class WalletService {
 	// the caller reads it via readPreimageRest and must close it.
 	private async openWalletStreamRest(): Promise<RestWalletStream> {
 		const controller = new AbortController();
-		const res = await fetch(`${this.gateway}/v1/wallet/subscribe`, {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify({ include_existing: true }),
-			signal: controller.signal,
-		});
+		const res = await this.gatewayPost("/v1/wallet/subscribe", { include_existing: true }, controller.signal);
 		if (!res.ok || !res.body) {
 			controller.abort();
 			throw new Error(`subscribe failed: ${res.status}`);
@@ -709,15 +719,34 @@ export class WalletService {
 		}
 	}
 
+	// gatewayPost sends one POST to the sidecar's gateway, with the macaroon
+	// when one is configured, and over a connection that trusts only the
+	// configured certificate when there is one. It refuses to send anything
+	// until startAndUnlock has accepted the gateway settings, and never
+	// follows a redirect, which would resend the macaroon and the body to
+	// another address.
+	private async gatewayPost(path: string, body: unknown, signal?: AbortSignal): Promise<Response> {
+		const access = this.gatewayAccess;
+		if (!this.gateway || !access) {
+			throw new Error("wallet not started: the wallet gateway has not been accepted");
+		}
+		const headers: Record<string, string> = { "Content-Type": "application/json" };
+		if (access.macaroonHex) {
+			headers[MACAROON_HEADER] = access.macaroonHex;
+		}
+		const init = { method: "POST", headers, body: JSON.stringify(body), signal };
+		const url = `${this.gateway}${path}`;
+		if (access.tlsCert) {
+			return requestWithCert(url, init, access.tlsCert, this.gatewayTimeoutMs);
+		}
+		return fetch(url, { ...init, redirect: "error" });
+	}
+
 	// rest issues a unary call against the sidecar's HTTP/JSON gateway. The
 	// gateway marshals with proto names, so requests and responses both use
 	// snake_case fields; proto bytes fields ride as base64 strings.
 	private async rest(path: string, body: unknown): Promise<any> {
-		const res = await fetch(`${this.gateway}${path}`, {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify(body),
-		});
+		const res = await this.gatewayPost(path, body);
 		const payload = await res.json().catch(() => ({}));
 		if (!res.ok) {
 			const err = new Error(`walletd ${path} failed (${res.status}): ${payload.message ?? ""}`) as WalletdError;
@@ -943,6 +972,148 @@ export function parseGateway(raw: string): URL | undefined {
 		return undefined;
 	}
 }
+
+// MACAROON_HEADER is the header waved's gateway reads a hex macaroon from and
+// hands to the daemon as gRPC metadata.
+const MACAROON_HEADER = "macaroon";
+
+// GatewayAccess is what the sidecar needs to reach its gateway beyond the URL:
+// the macaroon to present, hex encoded, and the certificate to trust in place
+// of the system roots.
+export interface GatewayAccess {
+	macaroonHex?: string;
+	tlsCert?: Buffer;
+}
+
+// gatewayAccessFromEnv checks the sidecar gateway settings and reads the
+// files they name. It refuses a gateway that is not an http or https URL,
+// plaintext http to any host but this machine, a certificate for a plaintext
+// gateway, and a macaroon or certificate file it cannot read.
+//
+// Exported for tests.
+export function gatewayAccessFromEnv(gateway: string): GatewayAccess {
+	const url = parseGateway(gateway);
+	if (!url) {
+		throw new Error(
+			"pi-402: PI402_WALLETD_GATEWAY must be an http:// or https:// URL, for example http://localhost:10031.",
+		);
+	}
+
+	const certPath = process.env.PI402_WALLETD_TLS_CERT;
+	if (url.protocol === "http:") {
+		if (!LOOPBACK_HOSTS.has(url.hostname)) {
+			throw new Error(
+				`pi-402: refusing plain http to the wallet gateway at ${url.host}; ` +
+					"a gateway on another host must use https://",
+			);
+		}
+		if (certPath) {
+			throw new Error(
+				"pi-402: PI402_WALLETD_TLS_CERT is set but PI402_WALLETD_GATEWAY is http://; " +
+					"use an https:// gateway so the certificate is checked",
+			);
+		}
+	}
+
+	const access: GatewayAccess = {};
+	if (certPath) {
+		access.tlsCert = readGatewayFile("PI402_WALLETD_TLS_CERT", certPath);
+	}
+	const macaroonPath = process.env.PI402_WALLETD_MACAROON_PATH;
+	if (macaroonPath) {
+		access.macaroonHex = readGatewayFile("PI402_WALLETD_MACAROON_PATH", macaroonPath).toString("hex");
+	}
+	return access;
+}
+
+// readGatewayFile reads a file a gateway setting names, and refuses to go on
+// without it: a gateway left without its macaroon or certificate is not the
+// gateway the operator configured.
+function readGatewayFile(name: string, path: string): Buffer {
+	let data: Buffer;
+	try {
+		data = readFileSync(path);
+	} catch (err) {
+		const detail = err instanceof Error ? err.message : String(err);
+		throw new Error(`pi-402: cannot read ${name} at ${path}: ${detail}`, { cause: err });
+	}
+	if (data.length === 0) {
+		throw new Error(`pi-402: ${name} at ${path} is empty`);
+	}
+	return data;
+}
+
+// requestWithCert makes an https request that trusts only the given
+// certificate, and returns the reply as a fetch Response. Node's fetch has no
+// option for its own trust roots, and a gateway certificate is often
+// self-signed. Like fetch with redirect "error", it never follows a redirect:
+// a 3xx comes back as a reply that is not ok. A connection silent for
+// timeoutMs is dropped with an error.
+function requestWithCert(
+	url: string,
+	init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal },
+	ca: Buffer,
+	timeoutMs: number,
+): Promise<Response> {
+	return new Promise((resolvePromise, reject) => {
+		// allowPartialTrustChain makes the configured certificate a trust
+		// anchor even when it is not self-signed: a proxy's own certificate,
+		// or the intermediate CA that signed it. The host name is still
+		// checked against the certificate the server presents.
+		const options = {
+			method: init.method,
+			headers: init.headers,
+			ca,
+			allowPartialTrustChain: true,
+			signal: init.signal,
+			timeout: timeoutMs,
+		};
+		let response: IncomingMessage | undefined;
+		const req = httpsRequest(url, options, (res) => {
+			response = res;
+			const status = res.statusCode ?? 0;
+			if (status < 200 || status > 599) {
+				// A fetch Response cannot hold such a status.
+				res.resume();
+				reject(new Error(`the wallet gateway answered with status ${status}`));
+				return;
+			}
+			try {
+				const headers = new Headers();
+				for (const [name, value] of Object.entries(res.headers)) {
+					if (value !== undefined) {
+						headers.set(name, Array.isArray(value) ? value.join(", ") : value);
+					}
+				}
+				if (NULL_BODY_STATUSES.has(status)) {
+					res.resume();
+					resolvePromise(new Response(null, { status, headers }));
+					return;
+				}
+				const body = Readable.toWeb(res) as unknown as ReadableStream<Uint8Array>;
+				resolvePromise(new Response(body, { status, headers }));
+			} catch (err) {
+				// Anything else a Response refuses is an error for the
+				// caller, not an exception thrown out of this callback.
+				res.resume();
+				reject(err);
+			}
+		});
+		req.on("timeout", () => {
+			const err = new Error(`the wallet gateway sent nothing for ${timeoutMs / 1000}s`);
+			// A body already handed to the caller ends with this error
+			// rather than a bare "aborted".
+			response?.destroy(err);
+			req.destroy(err);
+		});
+		req.on("error", reject);
+		req.end(init.body);
+	});
+}
+
+// NULL_BODY_STATUSES are the statuses, from 200 up, whose fetch Response must
+// have no body.
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
 // realPath resolves a path through symlinks. The wallet directory may not
 // exist before the first start, so the nearest part of it that does is

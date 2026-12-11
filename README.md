@@ -165,7 +165,12 @@ seed unless you either restore words you already hold with
 Two overrides exist. `PI402_WASM_DIR` points at a different WASM bundle than the
 bundled one, for example a fresh build from Wavelength. `PI402_WALLETD_GATEWAY`
 points at a native `waved` that is already running, and pi-402 then drives that
-daemon and loads no WASM.
+daemon and loads no WASM. `PI402_WALLETD_MACAROON_PATH` and
+`PI402_WALLETD_TLS_CERT` give it the daemon's macaroon and the certificate to
+trust. Plain `http://` is only accepted for a gateway on this machine. waved's
+gateway serves plain HTTP, so `https://` needs a TLS proxy in front of it, and
+`PI402_WALLETD_TLS_CERT` is that proxy's certificate or its CA, not waved's
+gRPC `tls.cert`.
 
 ## Configuration
 
@@ -183,7 +188,9 @@ daemon and loads no WASM.
 | `PI402_WALLET_DIR` | `$PI402_DATA_DIR/wallet` | Wallet databases and `seed.txt` |
 | `PI402_DATA_DIR` | `~/.pi402` | Token cache, credential cache, receipt ledger, and the wallet |
 | `PI402_WASM_DIR` | `<package>/wasm` | WASM bundle directory, overriding the bundled copy |
-| `PI402_WALLETD_GATEWAY` | unset | Use a native `waved` at this HTTP/JSON gateway (e.g. `http://localhost:10031`) instead of the embedded wallet |
+| `PI402_WALLETD_GATEWAY` | unset | Use a native `waved` at this HTTP/JSON gateway (e.g. `http://localhost:10031`) instead of the embedded wallet. `http://` only for this machine, otherwise `https://` |
+| `PI402_WALLETD_MACAROON_PATH` | unset | Macaroon file sent to the `waved` gateway on every call; pi-402 will not start if it cannot be read |
+| `PI402_WALLETD_TLS_CERT` | unset | Certificate or CA of the TLS proxy in front of an `https://` gateway, trusted in place of the system roots (not waved's gRPC `tls.cert`) |
 | `PI402_ARK_SERVER` | regtest only | Ark operator address; other networks resolve it by name |
 | `PI402_SWAP_SERVER` | regtest only | Swap server address; other networks resolve it by name |
 | `PI402_ESPLORA_URL` | regtest only | Esplora API; other networks resolve it by name |

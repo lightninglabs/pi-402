@@ -190,10 +190,18 @@ stateDiagram-v2
   verb every `WALLET_READY_POLL_MS` (200 ms) until `Ready`, for at most
   `WALLET_READY_TIMEOUT_MS` (60 000 ms). Unlock returns before the daemon's
   actors are up, which is why `ready` is set only after this poll.
-- **Sidecar.** When the gateway variable is set, the service probes
-  `/v1/wallet/status`, unlocks via `/v1/wallet/unlock` when needed, and creates
-  via `/v1/wallet/create` only if unlock failed because no wallet exists. It
-  sets `ready` immediately and does not poll.
+- **Sidecar.** When the gateway variable is set, `gatewayAccessFromEnv`
+  first refuses plain `http://` to any host but this machine and reads the
+  macaroon (`PI402_WALLETD_MACAROON_PATH`) and certificate
+  (`PI402_WALLETD_TLS_CERT`) files, failing if either cannot be read. Every
+  gateway call then sends the macaroon as hex in the `macaroon` header,
+  follows no redirect, and with a certificate set uses a TLS connection that
+  trusts only that certificate. No gateway call is made until these settings
+  are accepted.
+  The service then probes `/v1/wallet/status`, unlocks via
+  `/v1/wallet/unlock` when needed, and creates via `/v1/wallet/create` only if
+  unlock failed because no wallet exists. It sets `ready` immediately and does
+  not poll.
 
 In both backends the create path is entered only when `isWalletMissingError`
 matches. A wrong password or an unreachable daemon rethrows, so it cannot cause

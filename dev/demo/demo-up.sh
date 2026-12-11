@@ -140,6 +140,8 @@ tmux send-keys -t "$TMUX_SESSION:pricer" \
 	"$LIGHTMETER_BIN --config $HERE/$LIGHTMETER_CONFIG 2>&1 | tee $STATE/lightmeter.log" C-m
 
 # --------------------------------------------------------------- wallets ----
+# --rpc.notls and --rpc.no-macaroons turn off the daemon's TLS and macaroons.
+# They suit these throwaway demo wallets only.
 waved_cmd() {
 	local datadir="$1" rpc="$2" gateway="$3"
 	echo "$WAVED_BIN $WAVED_NET_FLAGS --datadir=$datadir \

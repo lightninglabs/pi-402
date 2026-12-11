@@ -133,6 +133,15 @@ copy, and the wallet cannot be recovered without it.
 A running native `waved` can be used instead of the embedded wallet. Set
 `PI402_WALLETD_GATEWAY` to its HTTP/JSON gateway (for example
 `http://localhost:10031`) and pi-402 drives that daemon and loads no WASM.
+Set `PI402_WALLETD_MACAROON_PATH` to the daemon's `admin.macaroon` and pi-402
+sends it on every call. Plain `http://` is only accepted for `localhost`,
+`127.0.0.1` and `[::1]`; a gateway on another host must use `https://`. An
+`https://` gateway is checked against the system roots, or only against the
+certificate in `PI402_WALLETD_TLS_CERT` when that is set. waved's gateway itself
+serves plain HTTP, so `https://` needs a TLS proxy in front of it, and
+`PI402_WALLETD_TLS_CERT` is that proxy's certificate or the CA that signed it,
+not waved's gRPC `tls.cert`. pi-402 will not start if either file cannot be
+read.
 
 ### Choosing a network
 
@@ -217,7 +226,9 @@ policy declines the payment. Set the ceiling above the bundle price you expect.
 | `PI402_WALLET_DIR` | `$PI402_DATA_DIR/wallet` | Where the embedded wallet keeps its databases and `seed.txt` |
 | `PI402_DATA_DIR` | `~/.pi402` | Token cache, credential cache, receipt ledger and wallet |
 | `PI402_WASM_DIR` | `<package>/wasm` | Directory holding the WASM bundle, overriding the bundled copy |
-| `PI402_WALLETD_GATEWAY` | unset | Use a native `waved` at this gateway URL (`http://` or `https://`) instead of the embedded wallet |
+| `PI402_WALLETD_GATEWAY` | unset | Use a native `waved` at this gateway URL instead of the embedded wallet. `http://` only for this machine, otherwise `https://` |
+| `PI402_WALLETD_MACAROON_PATH` | unset | Macaroon file sent to the `waved` gateway on every call |
+| `PI402_WALLETD_TLS_CERT` | unset | Certificate or CA of the TLS proxy in front of an `https://` gateway, trusted in place of the system roots (not waved's gRPC `tls.cert`) |
 | `PI402_ARK_SERVER` | regtest: `127.0.0.1:7070` | Ark operator address; other networks resolve it by name |
 | `PI402_SWAP_SERVER` | regtest: `127.0.0.1:8082` | Swap server address; other networks resolve it by name |
 | `PI402_ESPLORA_URL` | regtest: `http://127.0.0.1:3002` | Esplora API; other networks resolve it by name |
