@@ -88,6 +88,7 @@ receipt ledger, the stream translation).
 | `WalletService` (`wallet.ts`) | The backend choice (embedded or sidecar), the `ready` and `runtimeExited` flags, wallet creation and unlock, seed backup file, the quote-then-send sequence, the preimage wait. | Keys, swaps, and the Ark and Lightning protocols: those are Wavelength. |
 | `FileTokenStore`, `FileCredentialStore` (`store.ts`) | `tokens.json` and `credentials.json`: contents, permissions, merge-on-write, quarantine of corrupt files. | Cache keys and expiry values: the buyer loop chooses them. |
 | `FileReceiptLog` (`store.ts`) | `receipts.ndjson`: append, tolerant read, the UTC day sum. | What a receipt contains: `ClientReceipt` comes from the buyer loop; the extension adds `model`. |
+| `summarizeExpiry`, `noticeExpiry` (`expiry.ts`) | The notice horizon, the rule for when the session-start notice shows, and the wording of the notice and the `/wallet` expiry lines. | The expiry heights and the free-refresh window: Wavelength reports them through `WalletService.vtxoExpiry`. |
 | `registerWalletCommands`, `registerReceiptCommands` (`commands.ts`) | The `/wallet`, `/deposit`, `/fund`, `/balance` and `/receipts` handlers, `formatWalletStatus` and `parseFundAmount`. | Any state. Handlers call into `WalletService` and `FileReceiptLog`. |
 
 ### What the extension does not own

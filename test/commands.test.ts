@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatWalletStatus, parseFundAmount, parseSendInvoice } from "../src/commands.ts";
+import { formatWalletStatus, parseFundAmount, parseSendInvoice, registerWalletCommands } from "../src/commands.ts";
+import { EXPIRY_NOTICE_HORIZON_BLOCKS, type ExpirySnapshot, summarizeExpiry } from "../src/expiry.ts";
 
 test("parseFundAmount reads a plain sat amount", () => {
 	assert.equal(parseFundAmount("50000"), 50_000);
@@ -113,4 +114,98 @@ test("formatWalletStatus shows a funded wallet without a hint", () => {
 			"\n",
 		),
 	);
+});
+
+const NOW = new Date("2026-12-11T12:00:00Z");
+
+// expiring is a wallet snapshot with one 1,000 sat VTXO expiring blocksLeft
+// blocks past the tip, under a 144 block free-refresh window.
+function expiring(blocksLeft: number, freeWindowBlocks = 144): ExpirySnapshot {
+	return {
+		tipHeight: 10_000,
+		freeWindowBlocks,
+		vtxos: [{ amountSat: 1_000, batchExpiry: 10_000 + blocksLeft, status: "live" }],
+	};
+}
+
+test("formatWalletStatus shows when the earliest batch expires, without a hint while it is far off", () => {
+	const funded = { ...empty, spendableSat: 1_000 };
+	const text = formatWalletStatus(funded, summarizeExpiry(expiring(4_320)), NOW);
+	assert.equal(
+		text,
+		[
+			"pi-402 wallet (signet)",
+			"  spendable  1,000 sat",
+			"  expires    1,000 sat at block 14,320, 2027-01-10 (in about 30 days)",
+			"  refresh    from about block 14,176, 2027-01-09 (in about 29 days), while Pi is open",
+		].join("\n"),
+	);
+});
+
+test("formatWalletStatus asks for Pi to stay open from the notice horizon on", () => {
+	const funded = { ...empty, spendableSat: 1_000 };
+	const far = formatWalletStatus(funded, summarizeExpiry(expiring(EXPIRY_NOTICE_HORIZON_BLOCKS + 1)), NOW);
+	assert.doesNotMatch(far, /Open Pi|Leave Pi/);
+
+	const near = formatWalletStatus(funded, summarizeExpiry(expiring(EXPIRY_NOTICE_HORIZON_BLOCKS)), NOW);
+	assert.match(near, /\n\nOpen Pi again from about the refresh date and keep it open until the expires line/);
+
+	const open = formatWalletStatus(funded, summarizeExpiry(expiring(100)), NOW);
+	assert.match(open, /refresh {4}can start now, while Pi is open/);
+	assert.match(open, /\n\nLeave Pi running and keep it open until the expires line shows a later block\./);
+});
+
+// walletCommand registers the wallet commands against a fake Pi and wallet,
+// and returns the /wallet handler with the notices it produced.
+function walletCommand(vtxoExpiry: () => Promise<ExpirySnapshot>, timeoutMs?: number) {
+	const handlers = new Map<string, (args: string, ctx: any) => Promise<void>>();
+	const pi = { registerCommand: (name: string, cmd: any) => handlers.set(name, cmd.handler) };
+	const wallet = { status: async () => ({ ...empty, spendableSat: 1_000 }), vtxoExpiry };
+	registerWalletCommands(pi as any, wallet as any, timeoutMs);
+	const notices: string[] = [];
+	const ctx = { ui: { setStatus: () => {}, notify: (message: string) => notices.push(message) } };
+	return { run: () => handlers.get("wallet")?.("", ctx), notices };
+}
+
+test("/wallet shows the expiry it reads from the wallet", async () => {
+	const command = walletCommand(async () => expiring(100));
+	await command.run();
+	assert.match(command.notices[0], /expires {4}1,000 sat at block 10,100/);
+});
+
+test("/wallet still answers when the expiry read fails", async () => {
+	const command = walletCommand(async () => {
+		throw new Error("the wallet reported no chain height yet");
+	});
+	await command.run();
+	assert.equal(command.notices.length, 1);
+	assert.match(command.notices[0], /spendable {2}1,000 sat/);
+	assert.doesNotMatch(command.notices[0], /expires/);
+});
+
+test("/wallet answers without the expiry lines when the read stalls", async () => {
+	const command = walletCommand(() => new Promise(() => {}), 50);
+	let timer: NodeJS.Timeout | undefined;
+	const answered = await Promise.race([
+		Promise.resolve(command.run()).then(() => true),
+		new Promise<boolean>((resolve) => {
+			timer = setTimeout(() => resolve(false), 2_000);
+		}),
+	]);
+	clearTimeout(timer);
+	assert.equal(answered, true);
+	assert.equal(command.notices.length, 1);
+	assert.match(command.notices[0], /spendable {2}1,000 sat/);
+	assert.doesNotMatch(command.notices[0], /expires/);
+});
+
+test("/wallet waits for an expiry read that answers within the bound", async () => {
+	const command = walletCommand(() => new Promise((resolve) => setTimeout(() => resolve(expiring(100)), 20)), 1_000);
+	await command.run();
+	assert.match(command.notices[0], /expires {4}1,000 sat at block 10,100/);
+});
+
+test("/wallet shows today's date, not a past one, for a batch past its height", () => {
+	const text = formatWalletStatus({ ...empty, spendableSat: 1_000 }, summarizeExpiry(expiring(-500)), NOW);
+	assert.match(text, /expires {4}1,000 sat at block 9,500, 2026-12-11 \(now\)/);
 });

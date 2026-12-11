@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { type ExpirySummary, expiryHint, formatExpiryLines, summarizeExpiry } from "./expiry.ts";
 import { formatSat } from "./format.ts";
 import { type FileReceiptLog, receiptPaidSat } from "./store.ts";
 import { formatFooter } from "./usd.ts";
@@ -7,7 +8,13 @@ import { SendDeclinedError, type WalletService, type WalletStatus } from "./wall
 // registerWalletCommands wires the /wallet, /deposit, /fund, /send and /balance
 // slash commands. They surface the wallet's funding state to the user, out of band
 // from the inference path — the agent core never sees a boarding address.
-export function registerWalletCommands(pi: ExtensionAPI, wallet: WalletService): void {
+//
+// expiryTimeoutMs bounds the wait for the expiry lines on /wallet.
+export function registerWalletCommands(
+	pi: ExtensionAPI,
+	wallet: WalletService,
+	expiryTimeoutMs = EXPIRY_READ_TIMEOUT_MS,
+): void {
 	pi.registerCommand("wallet", {
 		description: "Show the pi-402 wallet: network, spendable, arriving and outgoing sats",
 		handler: async (_args: string, ctx: ExtensionCommandContext) => {
@@ -16,7 +23,9 @@ export function registerWalletCommands(pi: ExtensionAPI, wallet: WalletService):
 				"pi-402",
 				formatFooter(status.spendableSat, undefined, { outSat: status.outgoingSat, inSat: status.arrivingSat }),
 			);
-			ctx.ui.notify(formatWalletStatus(status), "info");
+
+			const expiry = await readExpiry(wallet, expiryTimeoutMs);
+			ctx.ui.notify(formatWalletStatus(status, expiry), "info");
 		},
 	});
 
@@ -88,9 +97,33 @@ export function registerWalletCommands(pi: ExtensionAPI, wallet: WalletService):
 	});
 }
 
+// EXPIRY_READ_TIMEOUT_MS is how long /wallet waits for the expiry read
+// before it answers without the expiry lines.
+export const EXPIRY_READ_TIMEOUT_MS = 3_000;
+
+// readExpiry reads the wallet's expiry summary for /wallet. The lines are
+// extra, so a read that fails or takes longer than timeoutMs gives undefined
+// and /wallet answers without them.
+async function readExpiry(
+	wallet: Pick<WalletService, "vtxoExpiry">,
+	timeoutMs: number,
+): Promise<ExpirySummary | undefined> {
+	let timer: NodeJS.Timeout | undefined;
+	const timeout = new Promise<undefined>((resolve) => {
+		timer = setTimeout(() => resolve(undefined), timeoutMs);
+	});
+	try {
+		return await Promise.race([wallet.vtxoExpiry().then(summarizeExpiry, () => undefined), timeout]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 // formatWalletStatus renders the /wallet report, ending with a next step when
-// the wallet is syncing, empty, or has a deposit arriving.
-export function formatWalletStatus(status: WalletStatus): string {
+// the wallet is syncing, empty, or has a deposit arriving. With an expiry
+// summary it also shows when the earliest batch expires and when the wallet
+// can refresh it, and asks for Pi to stay open when that is close.
+export function formatWalletStatus(status: WalletStatus, expiry?: ExpirySummary, now = new Date()): string {
 	const network = status.network ? ` (${status.network})` : "";
 	const lines = [`pi-402 wallet${network}`, `  spendable  ${formatSat(status.spendableSat)} sat`];
 	if (status.arrivingSat > 0) {
@@ -101,6 +134,9 @@ export function formatWalletStatus(status: WalletStatus): string {
 	}
 	if (status.creditSat > 0) {
 		lines.push(`  credit     ${formatSat(status.creditSat)} sat`);
+	}
+	if (expiry) {
+		lines.push(...formatExpiryLines(expiry, now));
 	}
 
 	// A wallet that is not ready can read zero for money it has.
@@ -116,6 +152,9 @@ export function formatWalletStatus(status: WalletStatus): string {
 			"",
 			"The wallet is empty. Run /fund <sats> to pay in over Lightning (seconds), or /deposit for an on-chain address (a confirmation plus an Ark round).",
 		);
+	}
+	if (expiry?.notice) {
+		lines.push("", expiryHint(expiry));
 	}
 	return lines.join("\n");
 }
