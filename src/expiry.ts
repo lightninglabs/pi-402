@@ -1,0 +1,200 @@
+import { formatSat } from "./format.ts";
+
+// Each VTXO in the wallet sits in a batch with an expiry height. The wallet
+// refreshes a VTXO into a new batch on its own, but only while it runs, and
+// automatic refresh starts no earlier than the operator's free-refresh window:
+// the last stretch of blocks before the batch expiry in which a refresh costs
+// nothing. The wallet may start later than the window opens, at its own
+// refresh target.
+// The embedded wallet runs only while Pi does, so this module works out when
+// someone has to have Pi open, and says so.
+
+// EXPIRY_NOTICE_HORIZON_BLOCKS is how close to its batch expiry a VTXO has to
+// be before the session-start notice names it, about three days of blocks.
+// The notice also shows once the operator's free-refresh window has opened,
+// whichever comes first.
+export const EXPIRY_NOTICE_HORIZON_BLOCKS = 432;
+
+// BLOCK_MINUTES is the average block interval used to turn a block count into
+// a rough time. Blocks are not that regular, so every time shown from it is
+// "about".
+const BLOCK_MINUTES = 10;
+
+// UNILATERAL_EXIT is the status of a VTXO already leaving on chain. Its batch
+// expiry no longer calls for a refresh, so it is left out.
+const UNILATERAL_EXIT = "unilateral_exit";
+
+// ExpiringVtxo is one VTXO as the wallet's vtxos view lists it.
+export interface ExpiringVtxo {
+	amountSat: number;
+	batchExpiry: number;
+	status: string;
+}
+
+// ExpirySnapshot is what the wallet reports about expiry: the chain height it
+// has seen, the operator's free-refresh window in blocks, and its VTXOs. The
+// window is zero when the operator advertises none, and undefined while the
+// wallet has not learned the operator's terms yet.
+export interface ExpirySnapshot {
+	tipHeight: number;
+	freeWindowBlocks: number | undefined;
+	vtxos: ExpiringVtxo[];
+}
+
+// WindowState is what is known about the free-refresh window of a batch:
+// "unknown" before the wallet has learned the operator's terms, "none" when
+// the operator advertises no window, "later" before it opens, and "open" once
+// it has.
+export type WindowState = "unknown" | "none" | "later" | "open";
+
+// ExpirySummary describes the earliest batch expiry among the wallet's VTXOs.
+export interface ExpirySummary {
+	// expiryHeight is the earliest batch expiry, and expirySat the sats in
+	// the VTXOs that expire at it.
+	expiryHeight: number;
+	expirySat: number;
+
+	// blocksLeft is how many blocks remain until expiryHeight. It is zero or
+	// less when the wallet has not yet processed a block past it.
+	blocksLeft: number;
+
+	// window is what is known about that batch's free-refresh window, and
+	// windowHeight where it opens when it is "later". Once the window is open
+	// no height is kept: with a window wider than the chain is tall, as on
+	// regtest, it would be below zero.
+	window: WindowState;
+	windowHeight: number | undefined;
+
+	// notice is true when the session-start notice should show: the window
+	// has opened, or the expiry is within the notice horizon.
+	notice: boolean;
+}
+
+// summarizeExpiry finds the earliest batch expiry among the snapshot's VTXOs
+// and whether it calls for the session-start notice. It returns undefined
+// when no VTXO has a usable expiry height.
+export function summarizeExpiry(
+	snapshot: ExpirySnapshot,
+	horizonBlocks = EXPIRY_NOTICE_HORIZON_BLOCKS,
+): ExpirySummary | undefined {
+	const vtxos = snapshot.vtxos.filter(
+		(v) => v.status !== UNILATERAL_EXIT && Number.isSafeInteger(v.batchExpiry) && v.batchExpiry > 0,
+	);
+	if (vtxos.length === 0) {
+		return undefined;
+	}
+
+	const expiryHeight = Math.min(...vtxos.map((v) => v.batchExpiry));
+	const expirySat = vtxos.filter((v) => v.batchExpiry === expiryHeight).reduce((sum, v) => sum + v.amountSat, 0);
+	const blocksLeft = expiryHeight - snapshot.tipHeight;
+	const size = snapshot.freeWindowBlocks;
+
+	let window: WindowState;
+	if (size === undefined) {
+		window = "unknown";
+	} else if (size <= 0) {
+		window = "none";
+	} else {
+		window = blocksLeft <= size ? "open" : "later";
+	}
+
+	return {
+		expiryHeight,
+		expirySat,
+		blocksLeft,
+		window,
+		windowHeight: window === "later" && size !== undefined ? expiryHeight - size : undefined,
+		notice: window === "open" || blocksLeft <= horizonBlocks,
+	};
+}
+
+// formatExpiryNotice is the session-start notice for a summary whose notice
+// flag is set. The window opening is the earliest the wallet may start a
+// refresh, not a promise that it starts then, so the notice points at the
+// visible sign of a refresh instead: a later expiry on /wallet.
+export function formatExpiryNotice(summary: ExpirySummary, now = new Date()): string {
+	const what =
+		`pi-402: ${formatSat(summary.expirySat)} sat in your wallet reaches its batch expiry ` +
+		`${aboutIn(summary.blocksLeft)} (block ${formatSat(summary.expiryHeight)}).`;
+	const keepOpen = "keep it open until /wallet shows a later expiry.";
+
+	switch (summary.window) {
+		case "none":
+			return (
+				`${what} The operator advertises no free-refresh window, so the wallet does not refresh it on ` +
+				"its own. /wallet shows the date."
+			);
+		case "unknown":
+			return `${what} The wallet has not learned the operator's refresh window yet. Open Pi often and ${keepOpen}`;
+		case "open":
+			return `${what} The wallet can refresh it on its own while Pi is running. Leave Pi running and ${keepOpen}`;
+		case "later": {
+			const opens = (summary.windowHeight ?? 0) - (summary.expiryHeight - summary.blocksLeft);
+			return (
+				`${what} The wallet can refresh it on its own while Pi is running, from about ` +
+				`${dateIn(opens, now)}. Open Pi again then and ${keepOpen}`
+			);
+		}
+	}
+}
+
+// formatExpiryLines is the expiry part of the /wallet report: when the
+// earliest batch expires and what is known about when the wallet can refresh
+// it. A refresh shows as a later block on the expires line.
+export function formatExpiryLines(summary: ExpirySummary, now = new Date()): string[] {
+	const tip = summary.expiryHeight - summary.blocksLeft;
+	const lines = [
+		`  expires    ${formatSat(summary.expirySat)} sat at block ${formatSat(summary.expiryHeight)}, ` +
+			dateIn(summary.blocksLeft, now),
+	];
+	switch (summary.window) {
+		case "unknown":
+			lines.push("  refresh    the wallet has not learned the operator's refresh window yet");
+			break;
+		case "open":
+			lines.push("  refresh    can start now, while Pi is open");
+			break;
+		case "later": {
+			const at = summary.windowHeight ?? 0;
+			lines.push(`  refresh    from about block ${formatSat(at)}, ${dateIn(at - tip, now)}, while Pi is open`);
+			break;
+		}
+	}
+	return lines;
+}
+
+// expiryHint is the advice the /wallet report ends with when the summary
+// calls for the notice.
+export function expiryHint(summary: ExpirySummary): string {
+	const until = "keep it open until the expires line shows a later block.";
+	switch (summary.window) {
+		case "none":
+			return "The operator advertises no free-refresh window, so the wallet does not refresh these funds on its own.";
+		case "unknown":
+			return `The wallet has not learned the operator's refresh window yet. Open Pi often and ${until}`;
+		case "open":
+			return `Leave Pi running and ${until}`;
+		case "later":
+			return `Open Pi again from about the refresh date and ${until}`;
+	}
+}
+
+// aboutIn renders a block count as a rough time from now.
+function aboutIn(blocks: number): string {
+	if (blocks <= 0) {
+		return "now";
+	}
+	const hours = (blocks * BLOCK_MINUTES) / 60;
+	if (hours < 48) {
+		const rounded = Math.max(1, Math.round(hours));
+		return `in about ${rounded} hour${rounded === 1 ? "" : "s"}`;
+	}
+	return `in about ${Math.round(hours / 24)} days`;
+}
+
+// dateIn renders a block count as a rough calendar date, with the time from
+// now beside it.
+function dateIn(blocks: number, now: Date): string {
+	const at = new Date(now.getTime() + Math.max(0, blocks) * BLOCK_MINUTES * 60_000);
+	return `${at.toISOString().slice(0, 10)} (${aboutIn(blocks)})`;
+}
