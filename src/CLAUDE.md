@@ -33,6 +33,11 @@ model provider backed by an embedded Wavelength wallet.
   hash is already in the ledger is never sent again (`InvoiceReusedError`),
   checked before and after writing the line. `/receipts` lists
   such payments, and `/receipts forget <hash>` clears one by hand.
+- `purchases.ts`: `ScopePurchases` lets one call at a time buy a token for
+  a seller and model. A call that reached a payment while another was
+  buying waits, then sends its request again (`PurchasedMeanwhile`)
+  instead of paying the challenge it held: with the token bought, or for a
+  fresh challenge if that purchase failed.
 - `commands.ts` — `/wallet`, `/fund`, `/deposit`, `/balance`, `/receipts`. Two
   funding paths: `/fund <sats>` returns a BOLT11 invoice (wallet `receive`,
   settled through an inbound swap in seconds), `/deposit` returns an on-chain

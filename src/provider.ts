@@ -11,6 +11,7 @@ import {
 } from "@earendil-works/pi-ai";
 import {
 	type ClientReceipt,
+	CredentialCache,
 	type CredentialStore,
 	createPayingFetch,
 	TokenCache,
@@ -22,12 +23,17 @@ import { estimateTokens } from "./bundle.ts";
 import type { ScopedInvoicePayer } from "./payer.ts";
 import type { PaymentScope } from "./pending.ts";
 import { mppIntents } from "./policy.ts";
+import { MAX_RESENDS, PurchasedMeanwhile, ResendLimitError, ScopePurchases, waitFor } from "./purchases.ts";
 import type { ReceiptRecord } from "./store.ts";
 import { PaymentOutcomeUnknownError } from "./wallet.ts";
 
 export interface StreamDeps {
 	payer: ScopedInvoicePayer;
 	policy: BuyerPolicy;
+
+	// purchases serialises the token purchases for each seller and model. One
+	// is made when not given; tests pass their own.
+	purchases?: ScopePurchases;
 
 	// pending, when given, is asked before every payment whether an earlier
 	// payment for the same seller and model is still without an outcome, and
@@ -46,7 +52,8 @@ export interface StreamDeps {
 
 	// credentialStore holds paid Payment credentials, the MPP counterpart to
 	// tokenStore. Durable storage keeps a retry that throws after the money
-	// moved from turning into a second payment on the next attempt.
+	// moved from turning into a second payment on the next attempt. When
+	// absent, credentials live in memory and die with the process.
 	credentialStore?: CredentialStore;
 
 	// receiptLog receives one record per settled payment, stamped with the
@@ -186,6 +193,33 @@ export function makeStreamSimple(deps: StreamDeps) {
 	// extends across processes too.
 	const tokenCache = deps.tokenStore ?? new TokenCache();
 
+	// Paid Payment credentials are kept per provider instance too. The
+	// provider always passes a store of its own to the buyer loop, so it sees
+	// every credential stored after a purchase (ScopePurchases needs that).
+	const credentialStore = deps.credentialStore ?? new CredentialCache();
+
+	// Purchases are serialised per seller and model across the calls of this
+	// provider, the same calls that share the token cache.
+	const purchases = deps.purchases ?? new ScopePurchases();
+
+	// Credential writes and deletes for one cache key run one at a time, so
+	// a delete that checks what is stored cannot interleave with a put.
+	const credentialWrites = new Map<string, Promise<void>>();
+	const inTurn = (key: string, write: () => void | Promise<void>): Promise<void> => {
+		const done = (credentialWrites.get(key) ?? Promise.resolve()).then(write);
+		const settled = done.then(
+			() => {},
+			() => {},
+		);
+		credentialWrites.set(key, settled);
+		void settled.then(() => {
+			if (credentialWrites.get(key) === settled) {
+				credentialWrites.delete(key);
+			}
+		});
+		return done;
+	};
+
 	return function streamSimple(
 		model: Model<Api>,
 		context: Context,
@@ -257,23 +291,98 @@ export function makeStreamSimple(deps: StreamDeps) {
 				// an earlier payment in the scope has no outcome. The check
 				// runs before the budget policy counts the amount, so a
 				// refusal spends no budget.
+				//
+				// Only one call buys for a scope at a time (ScopePurchases).
+				// The policy claims the scope before anything else, and the
+				// claim is held until the paid retry is back, so the token is
+				// cached by the time another call may buy. A call whose
+				// request went out before a token was bought sends it again
+				// with that token instead of paying. The caches are wrapped
+				// so ScopePurchases learns when a bought token is stored.
+				//
+				// With the session intent on, ScopePurchases is not used:
+				// a session deposit is kept in the SDK's session store, out
+				// of the provider's sight, and the SDK coalesces deposits
+				// for a session itself.
 				const scope: PaymentScope = { origin: originOf(model.baseUrl), model: wireModel };
+				const intents = mppIntents({
+					hasReturnInvoiceMinter: deps.returnInvoiceMinter !== undefined,
+				});
+				const serialised = !intents.includes("session");
 				const pending = deps.pending;
-				const payer: ScopedInvoicePayer = {
-					payInvoice: (input) => deps.payer.payInvoice({ ...input, scope }),
+				let seen: number;
+				let release: (() => void) | undefined;
+				let bought: number | undefined;
+				let presented: string | undefined;
+				let fetchSignal: AbortSignal | undefined;
+				// callSignal aborts when Pi aborts the call or the OpenAI
+				// client gives up on the request.
+				const callSignal = (): AbortSignal | undefined => {
+					const signals = [options?.signal, fetchSignal].filter(
+						(signal): signal is AbortSignal => signal !== undefined,
+					);
+					return signals.length > 0 ? AbortSignal.any(signals) : undefined;
 				};
-				const buyerPolicy: BuyerPolicy = pending
-					? {
-							assertAllowed: async (ctx) => {
-								await pending.assertNoneOpen(scope);
-								await deps.policy.assertAllowed(ctx);
-							},
+				const payer: ScopedInvoicePayer = {
+					payInvoice: async (input) => {
+						const paid = await deps.payer.payInvoice({ ...input, scope });
+						if (serialised) {
+							bought = purchases.bought(scope);
 						}
-					: deps.policy;
+						return paid;
+					},
+				};
+				const buyerPolicy: BuyerPolicy = {
+					assertAllowed: async (ctx) => {
+						if (serialised) {
+							release = await purchases.claim(scope, seen, callSignal());
+						}
+						await pending?.assertNoneOpen(scope);
+						await deps.policy.assertAllowed(ctx);
+					},
+				};
+				// noteStored tells ScopePurchases the bought token's write
+				// is over, failed or not, so no call waits on it for good.
+				const noteStored = async (write: () => void | Promise<void>): Promise<void> => {
+					try {
+						await write();
+					} finally {
+						if (bought !== undefined) {
+							purchases.stored(scope, bought);
+						}
+					}
+				};
+				const tokens: TokenStore = {
+					get: (key) => tokenCache.get(key),
+					put: (key, token) => noteStored(() => tokenCache.put(key, token)),
+				};
+				const credentials: CredentialStore = {
+					get: async (key) => {
+						const credential = await credentialStore.get(key);
+						presented = credential?.authorization;
+						return credential;
+					},
+					put: (key, credential) => noteStored(() => inTurn(key, () => credentialStore.put(key, credential))),
+					// The buyer loop deletes the credential a request was
+					// sent with when the request gets a 402. Another call
+					// may have stored a newer one since, and that one stays.
+					// An aborted call stops waiting for its turn; the drop
+					// still runs in turn, as it only removes the credential
+					// the seller refused.
+					delete: (key) => {
+						const drop = inTurn(key, async () => {
+							const stored = await credentialStore.get(key);
+							if (presented !== undefined && stored?.authorization === presented) {
+								await credentialStore.delete(key);
+							}
+						});
+						return waitFor(drop, callSignal());
+					},
+				};
 				const payingFetch = createPayingFetch({
 					payer,
 					buyerPolicy,
-					tokenCache,
+					tokenCache: tokens,
 					receiptCache,
 					mpp: {
 						// The session intent is only usable with a minter for
@@ -281,10 +390,8 @@ export function makeStreamSimple(deps: StreamDeps) {
 						// mppIntents refuses it otherwise, so a deposit is
 						// never paid for an open the server is guaranteed to
 						// refuse.
-						intents: mppIntents({
-							hasReturnInvoiceMinter: deps.returnInvoiceMinter !== undefined,
-						}),
-						credentialCache: deps.credentialStore,
+						intents,
+						credentialCache: credentials,
 						returnInvoiceMinter: deps.returnInvoiceMinter,
 						onReceiptMismatch: ({ receipt, reasons }) => {
 							console.warn(
@@ -303,15 +410,39 @@ export function makeStreamSimple(deps: StreamDeps) {
 					// paid bundle is never overwritten by another's payment.
 					fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
 						try {
-							return await payingFetch(input, {
-								...init,
-								routeId: tokenRouteId(input, wireModel),
-							});
+							fetchSignal = init?.signal ?? undefined;
+							// resends counts the resends in a row with no
+							// new token stored in between.
+							let resends = 0;
+							for (;;) {
+								seen = purchases.view(scope);
+								try {
+									return await payingFetch(input, {
+										...init,
+										routeId: tokenRouteId(input, wireModel),
+									});
+								} catch (err) {
+									// Another call bought a token after
+									// this request went out, or this call
+									// waited on another call's purchase:
+									// send it again.
+									if (!(err instanceof PurchasedMeanwhile)) {
+										throw err;
+									}
+									if (purchases.view(scope) !== seen) {
+										resends = 0;
+									} else if (++resends > MAX_RESENDS) {
+										throw new ResendLimitError();
+									}
+								}
+							}
 						} catch (err) {
 							if (err instanceof PaymentOutcomeUnknownError) {
 								paymentHold = err;
 							}
 							throw err;
+						} finally {
+							release?.();
 						}
 					}) as typeof fetch,
 					// The paying fetch owns retry semantics: it runs the L402
