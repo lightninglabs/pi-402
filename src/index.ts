@@ -11,6 +11,7 @@ import {
 } from "./bundle.ts";
 import { CatalogCache, type CatalogModel, fetchCatalog, toProviderModels } from "./catalog.ts";
 import { registerReceiptCommands, registerWalletCommands } from "./commands.ts";
+import { noticeExpiry } from "./expiry.ts";
 import { refreshWhileEmpty } from "./footer.ts";
 import { formatSat } from "./format.ts";
 import { MockInvoicePayer, WalletInvoicePayer } from "./payer.ts";
@@ -324,12 +325,30 @@ export default function (pi: ExtensionAPI): void {
 			await refreshBundle();
 			const balance = await showBalance();
 
+			// Say so when funds near their batch expiry: the wallet refreshes
+			// them only while Pi runs. Detached, so the reads never delay
+			// startup, and it never throws.
+			const target = ctx.ui;
+			const checkExpiry = () =>
+				noticeExpiry(
+					() => wallet.vtxoExpiry(),
+					(message, type) => target.notify(message, type),
+				);
+			const firstCheck = checkExpiry();
+
 			// The wallet reports ready before its first sync completes, so a
 			// zero here may be a read that beat the sync. Keep refreshing the
 			// footer for a bounded time rather than leave it stale until the
 			// first payment. This runs detached so startup is not delayed.
+			//
+			// The expiry check can beat the sync the same way, as during a
+			// seed restore, and find no VTXOs. If it did, check once more
+			// when the refresh ends: after the first sync, or once it gives
+			// up on an empty wallet.
 			if (!balance) {
-				void refreshWhileEmpty(readBalance, drawBalance);
+				void Promise.all([firstCheck, refreshWhileEmpty(readBalance, drawBalance)])
+					.then(([found]) => (found ? undefined : checkExpiry()))
+					.catch(() => {});
 			}
 		});
 

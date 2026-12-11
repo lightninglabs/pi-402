@@ -179,6 +179,34 @@ export function expiryHint(summary: ExpirySummary): string {
 	}
 }
 
+// noticeExpiry shows the session-start notice when the wallet's earliest
+// batch expiry calls for it, and resolves true when the wallet listed VTXOs
+// with an expiry to check. It is a convenience: it never throws, and a read
+// that fails is logged at debug level and resolves false.
+export async function noticeExpiry(
+	read: () => Promise<ExpirySnapshot>,
+	notify: (message: string, type: "warning") => void,
+): Promise<boolean> {
+	try {
+		const summary = summarizeExpiry(await read());
+		if (summary?.notice) {
+			notify(formatExpiryNotice(summary), "warning");
+		}
+		return summary !== undefined;
+	} catch (err) {
+		logDebug("skipped the expiry check", err);
+		return false;
+	}
+}
+
+// logDebug writes to stderr only when PI402_DEBUG_LEVEL asks for debug or
+// trace output, since anything written under Pi draws over its TUI.
+function logDebug(message: string, err: unknown): void {
+	if (/\b(debug|trace)\b/i.test(process.env.PI402_DEBUG_LEVEL ?? "")) {
+		console.error(`[pi-402] ${message}:`, err);
+	}
+}
+
 // parseTip reads the chain height and the operator's free-refresh window from
 // a getInfo response: PascalCase from the WASM bridge, snake_case from the
 // daemon gateway. The daemon sends no server info until it has learned the

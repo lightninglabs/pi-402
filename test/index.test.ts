@@ -3,6 +3,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
+import { EXPIRY_NOTICE_HORIZON_BLOCKS } from "../src/expiry.ts";
 import extension from "../src/index.ts";
 
 type Handler = (event: any, ctx: any) => Promise<void> | void;
@@ -13,11 +14,19 @@ const WALLET_KEY = Symbol.for("pi-402.walletService");
 // fakeRuntime installs a stand-in for the embedded wallet runtime's dispatcher
 // and records every verb the extension sends it. Like the real runtime, it
 // refuses a second start.
-function fakeRuntime(balance: () => number, pendingOutSat = 0) {
+function fakeRuntime(
+	balance: () => number,
+	pendingOutSat = 0,
+	verbs: Record<string, (req: any) => Promise<unknown>> = {},
+) {
 	const calls: string[] = [];
 	let started = false;
-	(globalThis as any).wavewalletdkCall = async (method: string) => {
+	(globalThis as any).wavewalletdkCall = async (method: string, req?: any) => {
 		calls.push(method);
+		const verb = verbs[method];
+		if (verb) {
+			return verb(req);
+		}
 		switch (method) {
 			case "start":
 				if (started) {
@@ -412,4 +421,177 @@ test("a response with cached usage reaches the bundle bar through onUsage", asyn
 	} finally {
 		server.close();
 	}
+});
+
+// expiryRuntime serves getInfo and the vtxos view as the WASM bridge does,
+// with one 1,000 sat VTXO expiring the given number of blocks past the tip.
+function expiryRuntime(blocksLeft: number, freeWindowBlocks: number) {
+	const tip = 250_000;
+	return fakeRuntime(() => 1_000, 0, {
+		getInfo: async () => ({ BlockHeight: tip, ServerInfo: { FreeRefreshWindowBlocks: freeWindowBlocks } }),
+		list: async () => ({
+			View: "vtxos",
+			VTXOs: {
+				VTXOs: [{ Outpoint: "aa:0", AmountSat: 1_000, Status: "live", BatchExpiry: tip + blocksLeft }],
+				Total: 1,
+			},
+		}),
+	});
+}
+
+// noticeUi records the notices it is handed.
+function noticeUi() {
+	const notices: { message: string; type: string }[] = [];
+	return {
+		notices,
+		ctx: {
+			ui: {
+				setStatus: () => {},
+				notify: (message: string, type: string) => notices.push({ message, type }),
+			},
+		},
+	};
+}
+
+// settle lets the detached checks that session_start starts run to the end.
+async function settle(): Promise<void> {
+	for (let i = 0; i < 10; i++) {
+		await new Promise((resolve) => setImmediate(resolve));
+	}
+}
+
+test("session_start warns when funds reach the notice horizon, and not a block before", async () => {
+	for (const [blocksLeft, shown] of [
+		[EXPIRY_NOTICE_HORIZON_BLOCKS, true],
+		[EXPIRY_NOTICE_HORIZON_BLOCKS + 1, false],
+	] as const) {
+		delete (globalThis as any)[WALLET_KEY];
+		expiryRuntime(blocksLeft, 0);
+		const ui = noticeUi();
+		await loadExtension().get("session_start")?.({}, ui.ctx);
+		await settle();
+
+		const expiry = ui.notices.filter((n) => /batch expiry/.test(n.message));
+		assert.equal(expiry.length, shown ? 1 : 0, `${blocksLeft} blocks left`);
+		if (shown) {
+			assert.equal(expiry[0].type, "warning");
+			assert.match(expiry[0].message, /1,000 sat in your wallet reaches its batch expiry/);
+		}
+	}
+});
+
+test("session_start warns once the free-refresh window opens, before the horizon", async () => {
+	const window = EXPIRY_NOTICE_HORIZON_BLOCKS + 300;
+	for (const [blocksLeft, shown] of [
+		[window, true],
+		[window + 1, false],
+	] as const) {
+		delete (globalThis as any)[WALLET_KEY];
+		expiryRuntime(blocksLeft, window);
+		const ui = noticeUi();
+		await loadExtension().get("session_start")?.({}, ui.ctx);
+		await settle();
+
+		const expiry = ui.notices.filter((n) => /batch expiry/.test(n.message));
+		assert.equal(expiry.length, shown ? 1 : 0, `${blocksLeft} blocks left`);
+		if (shown) {
+			assert.match(expiry[0].message, /can refresh it on its own while Pi is running\. Leave Pi running/);
+		}
+	}
+});
+
+test("session_start does not wait for the expiry check, and a failed read stays quiet", async () => {
+	// A getInfo that never answers must not hold up startup.
+	fakeRuntime(() => 1_000, 0, { getInfo: () => new Promise(() => {}) });
+	const stalled = noticeUi();
+	let timer: NodeJS.Timeout | undefined;
+	const started = await Promise.race([
+		Promise.resolve(loadExtension().get("session_start")?.({}, stalled.ctx)).then(() => true),
+		new Promise<boolean>((resolve) => {
+			timer = setTimeout(() => resolve(false), 2_000);
+		}),
+	]);
+	clearTimeout(timer);
+	assert.equal(started, true);
+	assert.deepEqual(stalled.notices, []);
+
+	// A read that fails is swallowed, not left as an unhandled rejection.
+	const unhandled: unknown[] = [];
+	const onUnhandled = (err: unknown) => unhandled.push(err);
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		delete (globalThis as any)[WALLET_KEY];
+		fakeRuntime(() => 1_000, 0, {
+			getInfo: async () => {
+				throw new Error("wallet actor not initialized");
+			},
+		});
+		const failed = noticeUi();
+		await loadExtension().get("session_start")?.({}, failed.ctx);
+		await settle();
+		assert.deepEqual(failed.notices, []);
+		assert.deepEqual(unhandled, []);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+	}
+});
+
+// waitFor polls until done() holds or the deadline passes. The follow-up
+// expiry check waits on the footer's balance poll, which ticks every two
+// seconds.
+async function waitFor(done: () => boolean, ms = 5_000): Promise<void> {
+	const deadline = Date.now() + ms;
+	while (!done() && Date.now() < deadline) {
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	}
+}
+
+// syncingRuntime is a wallet whose first status and list calls see nothing
+// yet, as during a seed restore, and whose later ones see a 1,000 sat VTXO
+// expiring blocksLeft blocks past the tip. It counts the list calls.
+function syncingRuntime(blocksLeft: number, firstListEmpty: boolean) {
+	const tip = 250_000;
+	let statuses = 0;
+	const counts = { list: 0 };
+	fakeRuntime(() => 1_000, 0, {
+		status: async () => ({ Ready: true, Balance: { ConfirmedSat: statuses++ < 2 ? 0 : 1_000 } }),
+		getInfo: async () => ({ BlockHeight: tip, ServerInfo: { FreeRefreshWindowBlocks: 0 } }),
+		list: async () => {
+			counts.list++;
+			const rows =
+				firstListEmpty && counts.list === 1
+					? []
+					: [{ Outpoint: "aa:0", AmountSat: 1_000, Status: "live", BatchExpiry: tip + blocksLeft }];
+			return { View: "vtxos", VTXOs: { VTXOs: rows, Total: rows.length } };
+		},
+	});
+	return counts;
+}
+
+test("session_start checks the expiry once more after the first sync when the first check found nothing", async () => {
+	const counts = syncingRuntime(10, true);
+	const ui = noticeUi();
+	await loadExtension().get("session_start")?.({}, ui.ctx);
+	await settle();
+	assert.equal(counts.list, 1);
+	assert.deepEqual(ui.notices, []);
+
+	await waitFor(() => ui.notices.length > 0);
+	assert.equal(counts.list, 2);
+	assert.equal(ui.notices.length, 1);
+	assert.match(ui.notices[0].message, /reaches its batch expiry/);
+});
+
+test("session_start does not check again when the first check found the VTXOs", async () => {
+	const counts = syncingRuntime(10, false);
+	const ui = noticeUi();
+	await loadExtension().get("session_start")?.({}, ui.ctx);
+	await settle();
+	assert.equal(ui.notices.length, 1);
+
+	// Past the first footer poll, by which the balance has synced.
+	await new Promise((resolve) => setTimeout(resolve, 2_500));
+	await settle();
+	assert.equal(counts.list, 1);
+	assert.equal(ui.notices.length, 1);
 });
