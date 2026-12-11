@@ -1,6 +1,7 @@
 import nodeFs, { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { type ExpirySnapshot, parseTip, parseVtxoList } from "./expiry.ts";
 import { formatSat } from "./format.ts";
 import { maxSatPerRequest, maxSatPerSend, perPaymentLimitMessage, unknownFeeLimitMessage } from "./policy.ts";
 import { dataDir } from "./store.ts";
@@ -120,6 +121,12 @@ const PREIMAGE_TIMEOUT_MS = 120_000;
 // operator; a minute means something upstream is not answering.
 const WALLET_READY_TIMEOUT_MS = 60_000;
 const WALLET_READY_POLL_MS = 200;
+
+// VTXO_LIST_LIMIT is how many VTXOs vtxoExpiry asks for in its one list
+// call: the daemon's own cap on a list page. The daemon lists the whole
+// inventory on every call and slices it, so paging by offset could read a
+// VTXO twice, or miss one, when the inventory changes between pages.
+const VTXO_LIST_LIMIT = 1_000;
 
 // WALLET_RECOVERY_WINDOW is how many unused addresses a restore scans past
 // before deciding it has found the end of the wallet's history. This is the
@@ -447,6 +454,27 @@ export class WalletService {
 			return parseWalletStatus(await this.rest("/v1/wallet/status", {}));
 		}
 		return parseWalletStatus(await this.requireCall()("status"));
+	}
+
+	// vtxoExpiry reads what the expiry notice needs: the chain height and the
+	// operator's free-refresh window from getInfo, and the VTXOs with their
+	// batch expiry heights from the list verb's vtxos view, in one call. A
+	// list shorter than the inventory's total throws rather than pass for the
+	// whole wallet: the VTXOs it leaves out could be the ones expiring first.
+	async vtxoExpiry(): Promise<ExpirySnapshot> {
+		const tip = parseTip(
+			this.gateway ? await this.rest("/v1/daemon/get-info", {}) : await this.requireCall()("getInfo"),
+		);
+
+		const raw = this.gateway
+			? await this.rest("/v1/wallet/list", { view: "LIST_VIEW_VTXOS", limit: VTXO_LIST_LIMIT, offset: 0 })
+			: await this.requireCall()("list", { View: "vtxos", Limit: VTXO_LIST_LIMIT, Offset: 0 });
+		const { vtxos, total } = parseVtxoList(raw);
+		if (total > vtxos.length) {
+			throw new Error(`the wallet listed ${vtxos.length} of its ${total} VTXOs`);
+		}
+
+		return { ...tip, vtxos };
 	}
 
 	// depositAddress returns an on-chain boarding address to fund the wallet.

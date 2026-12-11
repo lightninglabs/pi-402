@@ -179,6 +179,60 @@ export function expiryHint(summary: ExpirySummary): string {
 	}
 }
 
+// parseTip reads the chain height and the operator's free-refresh window from
+// a getInfo response: PascalCase from the WASM bridge, snake_case from the
+// daemon gateway. The daemon sends no server info until it has learned the
+// operator's terms, so the window is then undefined, not zero: zero means the
+// operator advertises none. A missing or zero height throws, since nothing
+// can be worked out without it.
+export function parseTip(raw: any): { tipHeight: number; freeWindowBlocks: number | undefined } {
+	const tipHeight = Number(raw?.BlockHeight ?? raw?.block_height ?? 0);
+	if (!Number.isSafeInteger(tipHeight) || tipHeight <= 0) {
+		throw new Error("the wallet reported no chain height yet");
+	}
+	const server = raw?.ServerInfo ?? raw?.server_info;
+	if (server === null || typeof server !== "object") {
+		return { tipHeight, freeWindowBlocks: undefined };
+	}
+	const window = Number(server.FreeRefreshWindowBlocks ?? server.free_refresh_window_blocks ?? 0);
+	return {
+		tipHeight,
+		freeWindowBlocks: Number.isSafeInteger(window) && window >= 0 ? window : undefined,
+	};
+}
+
+// parseVtxoList reads the list verb's vtxos view, in either casing, and the
+// inventory's total. The gateway sends amounts as strings. A VTXO listed
+// twice under one outpoint is kept once.
+export function parseVtxoList(raw: any): { vtxos: ExpiringVtxo[]; total: number } {
+	const inventory = raw?.VTXOs ?? raw?.vtxos;
+	if (inventory === null || typeof inventory !== "object") {
+		throw new Error("wallet list returned no vtxos view");
+	}
+	const rows = inventory.VTXOs ?? inventory.vtxos ?? [];
+	if (!Array.isArray(rows)) {
+		throw new Error("wallet list returned an unreadable vtxos view");
+	}
+	const seen = new Set<string>();
+	const vtxos: ExpiringVtxo[] = [];
+	for (const row of rows) {
+		const outpoint = String(row?.Outpoint ?? row?.outpoint ?? "");
+		if (outpoint !== "") {
+			if (seen.has(outpoint)) {
+				continue;
+			}
+			seen.add(outpoint);
+		}
+		vtxos.push({
+			amountSat: Math.max(0, Number(row?.AmountSat ?? row?.amount_sat ?? 0)) || 0,
+			batchExpiry: Number(row?.BatchExpiry ?? row?.batch_expiry ?? 0) || 0,
+			status: String(row?.Status ?? row?.status ?? ""),
+		});
+	}
+	const total = Number(inventory.Total ?? inventory.total ?? vtxos.length);
+	return { vtxos, total: Number.isSafeInteger(total) && total >= 0 ? total : vtxos.length };
+}
+
 // aboutIn renders a block count as a rough time from now.
 function aboutIn(blocks: number): string {
 	if (blocks <= 0) {
