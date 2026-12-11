@@ -488,6 +488,66 @@ test("startAndUnlock restores a supplied mnemonic and writes no seed file", asyn
 	}
 });
 
+// startWithFeeCap boots the embedded wallet against a stub and returns the
+// config the start call was given, or the error the bootstrap threw and the
+// calls made before it.
+async function startWithFeeCap(value: string | undefined): Promise<{ config?: any; error?: unknown; calls: string[] }> {
+	const env = await walletDirEnv();
+	const saved = process.env.PI402_MAX_OPERATOR_FEE_SAT;
+	if (value === undefined) {
+		delete process.env.PI402_MAX_OPERATOR_FEE_SAT;
+	} else {
+		process.env.PI402_MAX_OPERATOR_FEE_SAT = value;
+	}
+
+	let config: any;
+	const stub = embeddedStub({
+		start: (req) => {
+			config = req;
+			return {};
+		},
+		unlockWallet: () => ({}),
+		status: () => ({ Ready: true }),
+	});
+
+	try {
+		await new WalletService().startAndUnlock();
+		return { config, calls: stub.methods() };
+	} catch (error) {
+		return { error, calls: stub.methods() };
+	} finally {
+		stub.restore();
+		env.restore();
+		if (saved === undefined) {
+			delete process.env.PI402_MAX_OPERATOR_FEE_SAT;
+		} else {
+			process.env.PI402_MAX_OPERATOR_FEE_SAT = saved;
+		}
+	}
+}
+
+test("the embedded wallet starts with a 2,000 sat operator fee cap by default", async () => {
+	// Left out, the daemon would fall back to its own cap of 1,000,000 sat.
+	const { config, error } = await startWithFeeCap(undefined);
+	assert.equal(error, undefined);
+	assert.equal(config.max_operator_fee_sat, 2_000);
+});
+
+test("PI402_MAX_OPERATOR_FEE_SAT sets the operator fee cap", async () => {
+	const { config, error } = await startWithFeeCap("750");
+	assert.equal(error, undefined);
+	assert.equal(config.max_operator_fee_sat, 750);
+});
+
+test("a bad PI402_MAX_OPERATOR_FEE_SAT stops the wallet before it starts", async () => {
+	for (const value of ["abc", "0", "-5", "1.5", "1,000"]) {
+		const { error, calls } = await startWithFeeCap(value);
+		assert.ok(error instanceof Error, `${JSON.stringify(value)} must be refused`);
+		assert.match(error.message, /PI402_MAX_OPERATOR_FEE_SAT must be a positive whole number of sats/);
+		assert.deepEqual(calls, [], `${JSON.stringify(value)} must not reach the daemon`);
+	}
+});
+
 test("writeSeedFile never overwrites an existing seed file", async () => {
 	const env = await walletDirEnv();
 

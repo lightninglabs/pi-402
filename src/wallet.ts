@@ -2,7 +2,13 @@ import nodeFs, { existsSync, mkdirSync, readFileSync, writeFileSync } from "node
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { formatSat } from "./format.ts";
-import { maxSatPerRequest, maxSatPerSend, perPaymentLimitMessage, unknownFeeLimitMessage } from "./policy.ts";
+import {
+	maxSatPerRequest,
+	maxSatPerSend,
+	perPaymentLimitMessage,
+	readSatCeiling,
+	unknownFeeLimitMessage,
+} from "./policy.ts";
 import { dataDir } from "./store.ts";
 
 // WalletService runs against one of two wavewalletdk backends:
@@ -201,8 +207,11 @@ export class WalletService {
 			return;
 		}
 
+		// Read the config first, so a bad value fails before the runtime
+		// loads.
+		const startConfig = startConfigFromEnv();
 		this.call = await loadWavewalletdk((err) => this.noteRuntimeExit(err));
-		await this.call("start", startConfigFromEnv());
+		await this.call("start", startConfig);
 
 		// WalletPassword is a []byte on the SDK struct, and encoding/json
 		// reads a []byte from base64. The name has to be the struct's, not
@@ -776,7 +785,33 @@ function startConfigFromEnv(): Record<string, unknown> {
 		config.wallet_esplora_url = esplora;
 	}
 
+	// The daemon signs any round whose operator fee is within this cap, and
+	// it joins a round for a confirmed deposit on its own. Its built-in cap
+	// is 1,000,000 sat, far above what a round costs for a wallet this
+	// size, so the cap is always set here.
+	config.max_operator_fee_sat = maxOperatorFeeSat();
+
 	return config;
+}
+
+// DEFAULT_MAX_OPERATOR_FEE_SAT caps the operator fee the embedded wallet
+// accepts for one Ark round when PI402_MAX_OPERATOR_FEE_SAT is unset.
+//
+// A deposit pays the operator its margin plus a share of the round
+// transaction's mining fee. On signet that is a few hundred sat. On mainnet
+// the share grows with the fee rate: alone in a round, one deposit costs
+// about 1,600 sat at 10 sat/vB. Automatic refreshes must be free, so the cap
+// does not limit them. A round quoted above the cap is refused and the
+// deposit stays on chain, so raise this when depositing while fee rates are
+// high.
+const DEFAULT_MAX_OPERATOR_FEE_SAT = 2_000;
+
+// maxOperatorFeeSat returns the per-round operator fee cap for the embedded
+// wallet. A value that is not a positive whole number of sats throws, so a
+// typo stops the wallet from starting instead of leaving the daemon's
+// default in place.
+function maxOperatorFeeSat(): number {
+	return readSatCeiling("PI402_MAX_OPERATOR_FEE_SAT", DEFAULT_MAX_OPERATOR_FEE_SAT);
 }
 
 // walletDataDir is where the embedded daemon keeps its databases, and beside
