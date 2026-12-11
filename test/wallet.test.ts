@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -11,6 +14,7 @@ import {
 	assertSeedIsSafeToGenerate,
 	assertWasmDirIsCommonJs,
 	fundsFrom,
+	gatewayAccessFromEnv,
 	parseWalletStatus,
 	SendDeclinedError,
 	WalletService,
@@ -43,15 +47,27 @@ test("receiveInvoice passes a valid amount through to the backend", async () => 
 	await assert.rejects(() => wallet.receiveInvoice(50_000), /wallet not started/);
 });
 
+// useGateway points a wallet at a gateway as an accepted bootstrap would,
+// without running one.
+function useGateway(wallet: WalletService, url: string): void {
+	(wallet as any).gateway = url;
+	(wallet as any).gatewayAccess = {};
+}
+
 // gatewayStub stands in for the sidecar's HTTP/JSON gateway, recording the
-// paths called so a bootstrap can be checked by the route it took.
+// paths called so a bootstrap can be checked by the route it took, and the
+// macaroon header each call sent.
 function gatewayStub(routes: Record<string, () => { status: number; body: unknown }>) {
 	const calls: string[] = [];
+	const macaroons: Array<string | null> = [];
+	const bodies: Record<string, any> = {};
 	const original = globalThis.fetch;
 
-	globalThis.fetch = (async (url: string | URL | Request) => {
+	globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
 		const path = new URL(typeof url === "string" ? url : url instanceof URL ? url.href : url.url).pathname;
 		calls.push(path);
+		macaroons.push(new Headers(init?.headers).get("macaroon"));
+		bodies[path] = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
 		const handler = routes[path];
 		if (!handler) {
 			throw new Error(`unexpected call to ${path}`);
@@ -65,6 +81,8 @@ function gatewayStub(routes: Record<string, () => { status: number; body: unknow
 
 	return {
 		calls,
+		macaroons,
+		bodies,
 		restore: () => {
 			globalThis.fetch = original;
 		},
@@ -89,29 +107,222 @@ const notReady = () => ({
 	},
 });
 
+// noWalletYet answers unlock the way waved does before any wallet exists.
+const noWalletYet = () => ({
+	status: 400,
+	body: {
+		code: 9,
+		message: "unlock wallet: rpc error: code = FailedPrecondition desc = wallet is not locked (state=none)",
+	},
+});
+
+// daemonOn answers get-info as a waved on the given network.
+const daemonOn = (network: string) => () => ({
+	status: 200,
+	body: { version: "0.0.0-test", network, wallet_state: "WALLET_STATE_NONE" },
+});
+
+const SEED_WORDS = ["abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract"];
+
 test("startAndUnlock creates the wallet when the status probe reports none exists", async () => {
 	// The first run of a fresh sidecar fails the status probe outright rather
 	// than answering "not created". Treating that as fatal aborts the whole
 	// session before the create path is ever reached, which is exactly the
 	// state create exists to resolve.
+	const env = await walletDirEnv();
 	const stub = gatewayStub({
 		"/v1/wallet/status": notReady,
-		"/v1/wallet/unlock": () => ({
-			status: 400,
-			body: {
-				code: 9,
-				message: "unlock wallet: rpc error: code = FailedPrecondition desc = wallet is not locked (state=none)",
-			},
-		}),
-		"/v1/wallet/create": () => ({ status: 200, body: { identity_pubkey: "02aa" } }),
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("regtest"),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: SEED_WORDS, identity_pubkey: "02aa" } }),
 	});
 
 	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
 	try {
 		await new WalletService().startAndUnlock();
-		assert.deepEqual(stub.calls, ["/v1/wallet/status", "/v1/wallet/unlock", "/v1/wallet/create"]);
+		assert.deepEqual(stub.calls, [
+			"/v1/wallet/status",
+			"/v1/wallet/unlock",
+			"/v1/daemon/get-info",
+			"/v1/wallet/create",
+		]);
 	} finally {
 		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a sidecar create writes the generated seed beside the wallet", async () => {
+	const env = await walletDirEnv();
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("regtest"),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: SEED_WORDS, identity_pubkey: "02aa" } }),
+	});
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await new WalletService().startAndUnlock();
+
+		// Generating sends no restore fields.
+		assert.deepEqual(Object.keys(stub.bodies["/v1/wallet/create"]), ["wallet_password"]);
+
+		const seedPath = join(env.dir, "seed.txt");
+		assert.equal(await readFile(seedPath, "utf8"), `${SEED_WORDS.join(" ")}\n`);
+		assert.equal((await stat(seedPath)).mode & 0o777, 0o600, "the seed file must be owner-only");
+	} finally {
+		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a sidecar create restores a supplied mnemonic and writes no seed file", async () => {
+	const env = await walletDirEnv();
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("regtest"),
+		// waved echoes a restored mnemonic back.
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: ["alpha", "beta"], recovery_ran: true } }),
+	});
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await withEnv("PI402_WALLET_MNEMONIC", " alpha\tbeta ", async () => {
+			await new WalletService().startAndUnlock();
+		});
+
+		const req = stub.bodies["/v1/wallet/create"];
+		assert.deepEqual(req.mnemonic, ["alpha", "beta"]);
+		assert.equal(req.recover_state, true);
+		assert.equal(req.recovery_window, 100);
+		assert.ok(!existsSync(join(env.dir, "seed.txt")), "a restore must not write a seed file");
+	} finally {
+		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a sidecar create runs the seed guards before creating anything", async () => {
+	const env = await walletDirEnv();
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("regtest"),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: SEED_WORDS } }),
+	});
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await writeFile(join(env.dir, "seed.txt"), "old words from an earlier wallet\n", { mode: 0o600 });
+		await assert.rejects(() => new WalletService().startAndUnlock(), /seed file already exists/);
+
+		assert.ok(!stub.calls.includes("/v1/wallet/create"), "must not have created a wallet");
+	} finally {
+		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a sidecar create follows the daemon's network, not a PI402_NETWORK left unset", async () => {
+	const env = await walletDirEnv();
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("mainnet"),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: SEED_WORDS } }),
+	});
+	const savedNetwork = process.env.PI402_NETWORK;
+	delete process.env.PI402_NETWORK;
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		// The default password passes the first check, which only knows the
+		// regtest default, and is refused once the daemon says mainnet.
+		await assert.rejects(() => new WalletService().startAndUnlock(), /default password/);
+
+		await withEnv("PI402_WALLET_PASSWORD", "test-only-not-a-real-password", async () => {
+			await assert.rejects(() => new WalletService().startAndUnlock(), /refusing to generate a mainnet wallet seed/);
+		});
+		assert.ok(!stub.calls.includes("/v1/wallet/create"), "must not have created a wallet");
+		assert.ok(!existsSync(join(env.dir, "seed.txt")), "no plaintext seed without the opt-in");
+
+		// With the opt-in, the mainnet seed is generated and written.
+		await withEnv("PI402_WALLET_PASSWORD", "test-only-not-a-real-password", () =>
+			withEnv("PI402_ALLOW_PLAINTEXT_SEED", "1", () => new WalletService().startAndUnlock()),
+		);
+		assert.equal(await readFile(join(env.dir, "seed.txt"), "utf8"), `${SEED_WORDS.join(" ")}\n`);
+	} finally {
+		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+		if (savedNetwork !== undefined) {
+			process.env.PI402_NETWORK = savedNetwork;
+		}
+	}
+});
+
+test("a sidecar create refuses a network it cannot read or that disagrees with PI402_NETWORK", async () => {
+	const env = await walletDirEnv();
+	let info: () => { status: number; body: unknown } = daemonOn("signet");
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": () => info(),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: SEED_WORDS } }),
+	});
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await withEnv("PI402_NETWORK", "regtest", async () => {
+			await assert.rejects(
+				() => new WalletService().startAndUnlock(),
+				/PI402_NETWORK is regtest but the waved behind http:\/\/localhost:10041 runs on signet/,
+			);
+		});
+
+		info = () => ({ status: 200, body: { version: "0.0.0-test" } });
+		await assert.rejects(() => new WalletService().startAndUnlock(), /did not report its network/);
+
+		info = () => ({ status: 500, body: { code: 7, message: "permission denied" } });
+		await assert.rejects(() => new WalletService().startAndUnlock(), /permission denied/);
+
+		assert.ok(!stub.calls.includes("/v1/wallet/create"), "must not have created a wallet");
+	} finally {
+		stub.restore();
+		env.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a sidecar create that returns no seed words names the gateway's wallet to delete", async () => {
+	const env = await walletDirEnv();
+	const stub = gatewayStub({
+		"/v1/wallet/status": notReady,
+		"/v1/wallet/unlock": noWalletYet,
+		"/v1/daemon/get-info": daemonOn("regtest"),
+		"/v1/wallet/create": () => ({ status: 200, body: { mnemonic: [], identity_pubkey: "02aa" } }),
+	});
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await assert.rejects(
+			() => new WalletService().startAndUnlock(),
+			(err: Error) => {
+				assert.match(err.message, /no seed backup/);
+				assert.match(err.message, /delete the wallet of the waved behind http:\/\/localhost:10041/);
+				return true;
+			},
+		);
+		assert.ok(!existsSync(join(env.dir, "seed.txt")), "no seed file must be left behind");
+	} finally {
+		stub.restore();
+		env.restore();
 		delete process.env.PI402_WALLETD_GATEWAY;
 	}
 });
@@ -147,6 +358,459 @@ test("startAndUnlock only unlocks when a wallet already exists but is locked", a
 	} finally {
 		stub.restore();
 		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("gatewayAccessFromEnv allows plain http only to this machine", async () => {
+	for (const gateway of [
+		"http://localhost:10031",
+		"http://127.0.0.1:10031",
+		"http://[::1]:10031",
+		"https://wallet.example",
+	]) {
+		assert.deepEqual(gatewayAccessFromEnv(gateway), {}, gateway);
+	}
+	for (const gateway of ["http://192.0.2.10:10031", "http://wallet.example:10031", "http://localhost.example:10031"]) {
+		assert.throws(() => gatewayAccessFromEnv(gateway), /refusing plain http/, gateway);
+	}
+	assert.throws(() => gatewayAccessFromEnv("localhost:10031"), /must be an http:\/\/ or https:\/\/ URL/);
+
+	// A certificate can only be checked on a TLS connection, so naming one
+	// for a plaintext gateway is a mistake to stop on, not to ignore.
+	await withEnv("PI402_WALLETD_TLS_CERT", GATEWAY_CERT, async () => {
+		assert.throws(() => gatewayAccessFromEnv("http://localhost:10031"), /PI402_WALLETD_TLS_CERT is set/);
+	});
+});
+
+test("startAndUnlock refuses plain http to a gateway on another host before calling it", async () => {
+	const stub = gatewayStub({ "/v1/wallet/status": () => ({ status: 200, body: { unlocked: true } }) });
+
+	process.env.PI402_WALLETD_GATEWAY = "http://192.0.2.10:10031";
+	try {
+		await assert.rejects(() => new WalletService().startAndUnlock(), /refusing plain http/);
+		assert.deepEqual(stub.calls, []);
+	} finally {
+		stub.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("a refused gateway is never called later, with or without its settings", async () => {
+	const stub = gatewayStub({
+		"/v1/wallet/status": () => ({ status: 500, body: { code: 13, message: "internal error" } }),
+		"/v1/wallet/deposit": () => ({ status: 200, body: { onchain_address: "bcrt1qfake" } }),
+	});
+	const dir = await mkdtemp(join(tmpdir(), "pi402-macaroon-"));
+	const wallet = new WalletService();
+
+	try {
+		// A gateway on another host is refused, and later calls do not go
+		// there either.
+		process.env.PI402_WALLETD_GATEWAY = "http://192.0.2.10:10031";
+		await assert.rejects(() => wallet.startAndUnlock(), /refusing plain http/);
+		await assert.rejects(() => wallet.status(), /not started/);
+		await assert.rejects(() => wallet.depositAddress(), /not started/);
+		assert.deepEqual(stub.calls, []);
+
+		// A gateway accepted on one attempt is dropped when a later attempt
+		// refuses its settings, so it is not called without the macaroon.
+		process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+		await assert.rejects(() => wallet.startAndUnlock(), /internal error/);
+		await withEnv("PI402_WALLETD_MACAROON_PATH", join(dir, "missing.macaroon"), async () => {
+			await assert.rejects(() => wallet.startAndUnlock(), /cannot read PI402_WALLETD_MACAROON_PATH/);
+		});
+		await assert.rejects(() => wallet.depositAddress(), /not started/);
+		assert.deepEqual(stub.calls, ["/v1/wallet/status"]);
+
+		// The gateway calls themselves refuse while no settings are accepted.
+		const unchecked = new WalletService();
+		(unchecked as any).gateway = "http://localhost:10041";
+		await assert.rejects(() => unchecked.depositAddress(), /has not been accepted/);
+		assert.deepEqual(stub.calls, ["/v1/wallet/status"]);
+	} finally {
+		stub.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("startAndUnlock refuses a macaroon path it cannot read before calling the gateway", async () => {
+	const stub = gatewayStub({ "/v1/wallet/status": () => ({ status: 200, body: { unlocked: true } }) });
+	const dir = await mkdtemp(join(tmpdir(), "pi402-macaroon-"));
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await withEnv("PI402_WALLETD_MACAROON_PATH", join(dir, "missing.macaroon"), async () => {
+			await assert.rejects(() => new WalletService().startAndUnlock(), /cannot read PI402_WALLETD_MACAROON_PATH/);
+		});
+		await writeFile(join(dir, "empty.macaroon"), "");
+		await withEnv("PI402_WALLETD_MACAROON_PATH", join(dir, "empty.macaroon"), async () => {
+			await assert.rejects(() => new WalletService().startAndUnlock(), /PI402_WALLETD_MACAROON_PATH .* is empty/);
+		});
+		assert.deepEqual(stub.calls, []);
+	} finally {
+		stub.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+test("the sidecar sends the configured macaroon, hex encoded, on every gateway call", async () => {
+	const stub = gatewayStub({
+		"/v1/wallet/status": () => ({ status: 200, body: { unlocked: false } }),
+		"/v1/wallet/unlock": () => ({ status: 200, body: {} }),
+		"/v1/wallet/subscribe": () => ({ status: 200, body: {} }),
+	});
+	const dir = await mkdtemp(join(tmpdir(), "pi402-macaroon-"));
+	const macaroonPath = join(dir, "admin.macaroon");
+	await writeFile(macaroonPath, Buffer.from([0x02, 0x01, 0xab, 0xff]));
+
+	process.env.PI402_WALLETD_GATEWAY = "http://localhost:10041";
+	try {
+		await withEnv("PI402_WALLETD_MACAROON_PATH", macaroonPath, async () => {
+			const wallet = new WalletService();
+			await wallet.startAndUnlock();
+			const stream = await (wallet as any).openWalletStreamRest();
+			stream.close();
+		});
+		assert.deepEqual(stub.calls, ["/v1/wallet/status", "/v1/wallet/unlock", "/v1/wallet/subscribe"]);
+		assert.deepEqual(stub.macaroons, ["0201abff", "0201abff", "0201abff"]);
+	} finally {
+		stub.restore();
+		delete process.env.PI402_WALLETD_GATEWAY;
+	}
+});
+
+// GATEWAY_CERT and GATEWAY_KEY are a self-signed pair for localhost and
+// 127.0.0.1, made for these tests only.
+const GATEWAY_CERT = join(import.meta.dirname, "fixtures", "gateway-tls.crt");
+const GATEWAY_KEY = join(import.meta.dirname, "fixtures", "gateway-tls.key");
+
+// tlsGateway serves the given routes over https with the test certificate,
+// recording each path and the macaroon header it was called with.
+async function tlsGateway(
+	routes: Record<string, (res: ServerResponse) => void>,
+	cert: string | string[] = GATEWAY_CERT,
+	key = GATEWAY_KEY,
+) {
+	const seen: Array<{ path: string; macaroon: string | undefined }> = [];
+	// A list of certificates is served as a chain, leaf first.
+	const chain = Buffer.concat(await Promise.all([cert].flat().map((path) => readFile(path))));
+	const server = createHttpsServer({ cert: chain, key: await readFile(key) }, (req, res) => {
+		const path = req.url ?? "";
+		const macaroon = req.headers.macaroon;
+		seen.push({ path, macaroon: Array.isArray(macaroon) ? macaroon.join(",") : macaroon });
+		req.resume();
+		req.on("end", () => {
+			const route = routes[path];
+			if (!route) {
+				res.writeHead(404).end();
+				return;
+			}
+			route(res);
+		});
+	});
+	await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+	const { port } = server.address() as AddressInfo;
+	return {
+		url: `https://127.0.0.1:${port}`,
+		seen,
+		close: () =>
+			new Promise<void>((resolveClose) => {
+				server.closeAllConnections();
+				server.close(() => resolveClose());
+			}),
+	};
+}
+
+test("the sidecar trusts the configured certificate on an https gateway", async () => {
+	const gateway = await tlsGateway({
+		"/v1/wallet/status": (res) => {
+			res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ unlocked: true }));
+		},
+		"/v1/wallet/subscribe": (res) => {
+			// A live stream: one entry, then the connection stays open.
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.write(`${JSON.stringify({ result: { id: "e1" } })}\n`);
+		},
+	});
+	const dir = await mkdtemp(join(tmpdir(), "pi402-macaroon-"));
+	const macaroonPath = join(dir, "admin.macaroon");
+	await writeFile(macaroonPath, Buffer.from([0xca, 0xfe]));
+
+	process.env.PI402_WALLETD_GATEWAY = gateway.url;
+	try {
+		// The certificate is self-signed, so the system roots refuse it.
+		await assert.rejects(() => new WalletService().startAndUnlock());
+
+		await withEnv("PI402_WALLETD_TLS_CERT", GATEWAY_CERT, async () => {
+			await withEnv("PI402_WALLETD_MACAROON_PATH", macaroonPath, async () => {
+				const wallet = new WalletService();
+				await wallet.startAndUnlock();
+
+				// The stream arrives as it is written, and closing it ends
+				// the request rather than waiting for the server.
+				const stream = await (wallet as any).openWalletStreamRest();
+				const { value } = await stream.reader.read();
+				assert.match(new TextDecoder().decode(value), /"e1"/);
+				stream.close();
+			});
+		});
+
+		assert.deepEqual(gateway.seen.slice(-2), [
+			{ path: "/v1/wallet/status", macaroon: "cafe" },
+			{ path: "/v1/wallet/subscribe", macaroon: "cafe" },
+		]);
+	} finally {
+		delete process.env.PI402_WALLETD_GATEWAY;
+		await gateway.close();
+	}
+});
+
+// OTHER_CERT and OTHER_KEY are a second self-signed pair for the same names,
+// standing in for a gateway that is not the one pinned.
+const OTHER_CERT = join(import.meta.dirname, "fixtures", "other-tls.crt");
+const OTHER_KEY = join(import.meta.dirname, "fixtures", "other-tls.key");
+
+// pinnedEnv sets a gateway pinned to the test certificate with a macaroon,
+// runs fn, and clears the settings again.
+async function pinnedEnv(url: string, fn: () => Promise<void>, trust = GATEWAY_CERT): Promise<void> {
+	const dir = await mkdtemp(join(tmpdir(), "pi402-macaroon-"));
+	const macaroonPath = join(dir, "admin.macaroon");
+	await writeFile(macaroonPath, Buffer.from([0xca, 0xfe]));
+	await withEnv("PI402_WALLETD_GATEWAY", url, () =>
+		withEnv("PI402_WALLETD_TLS_CERT", trust, () => withEnv("PI402_WALLETD_MACAROON_PATH", macaroonPath, fn)),
+	);
+}
+
+const statusUnlocked = (res: ServerResponse) => {
+	res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ unlocked: true }));
+};
+
+test("a pinned gateway with another certificate is refused and gets no macaroon", async () => {
+	const gateway = await tlsGateway({ "/v1/wallet/status": statusUnlocked }, OTHER_CERT, OTHER_KEY);
+	try {
+		await pinnedEnv(gateway.url, async () => {
+			await assert.rejects(() => new WalletService().startAndUnlock(), /self-signed|certificate/);
+		});
+		assert.deepEqual(gateway.seen, []);
+	} finally {
+		await gateway.close();
+	}
+});
+
+// The chain fixtures are a test-only root CA, an intermediate CA it signed,
+// and a leaf for localhost and 127.0.0.1 the intermediate signed. Only the
+// leaf's key is kept.
+const CHAIN_ROOT = join(import.meta.dirname, "fixtures", "chain-root.crt");
+const CHAIN_INTERMEDIATE = join(import.meta.dirname, "fixtures", "chain-intermediate.crt");
+const CHAIN_LEAF = join(import.meta.dirname, "fixtures", "chain-leaf.crt");
+const CHAIN_LEAF_KEY = join(import.meta.dirname, "fixtures", "chain-leaf.key");
+
+test("a pinned certificate may be the gateway's own or a CA above it", async () => {
+	const gateway = await tlsGateway(
+		{ "/v1/wallet/status": statusUnlocked },
+		[CHAIN_LEAF, CHAIN_INTERMEDIATE],
+		CHAIN_LEAF_KEY,
+	);
+	try {
+		// The leaf and the intermediate are not self-signed, and are still
+		// trusted when they are the configured certificate.
+		for (const trust of [CHAIN_INTERMEDIATE, CHAIN_LEAF, CHAIN_ROOT]) {
+			await pinnedEnv(gateway.url, () => new WalletService().startAndUnlock(), trust);
+		}
+		assert.equal(gateway.seen.length, 3);
+
+		await pinnedEnv(
+			gateway.url,
+			async () => {
+				await assert.rejects(() => new WalletService().startAndUnlock(), /certificate/);
+			},
+			OTHER_CERT,
+		);
+
+		// The host name is still checked: 0.0.0.0 reaches the same server
+		// but is not one of the leaf's names.
+		await pinnedEnv(
+			`https://0.0.0.0:${new URL(gateway.url).port}`,
+			async () => {
+				await assert.rejects(() => new WalletService().startAndUnlock(), /altnames/);
+			},
+			CHAIN_INTERMEDIATE,
+		);
+		assert.equal(gateway.seen.length, 3);
+	} finally {
+		await gateway.close();
+	}
+});
+
+test("closing a pinned stream rejects a pending read", async () => {
+	const gateway = await tlsGateway({
+		"/v1/wallet/status": statusUnlocked,
+		"/v1/wallet/subscribe": (res) => {
+			// Headers only: the stream is open and nothing has arrived yet.
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.flushHeaders();
+		},
+	});
+	try {
+		await pinnedEnv(gateway.url, async () => {
+			const wallet = new WalletService();
+			await wallet.startAndUnlock();
+			const stream = await (wallet as any).openWalletStreamRest();
+			const pending = stream.reader.read();
+			stream.close();
+			const outcome = await Promise.race([
+				pending.then(
+					() => "resolved",
+					() => "rejected",
+				),
+				new Promise((resolveWait) => setTimeout(() => resolveWait("still waiting"), 2_000)),
+			]);
+			assert.equal(outcome, "rejected");
+		});
+	} finally {
+		await gateway.close();
+	}
+});
+
+test("a pinned gateway that answers with an impossible status is an error, not a crash", async () => {
+	const gateway = await tlsGateway({ "/v1/wallet/status": (res) => res.writeHead(600).end("{}") });
+	try {
+		await pinnedEnv(gateway.url, async () => {
+			await assert.rejects(() => new WalletService().startAndUnlock(), /answered with status 600/);
+		});
+	} finally {
+		await gateway.close();
+	}
+});
+
+test("a pinned gateway that answers 205 is read as an empty reply, not a crash", async () => {
+	// 205 is one of the statuses a fetch Response must hold with no body.
+	const gateway = await tlsGateway({
+		"/v1/wallet/status": (res) => res.writeHead(205).end(),
+		"/v1/wallet/unlock": (res) => res.writeHead(205).end(),
+	});
+	try {
+		await pinnedEnv(gateway.url, async () => {
+			await new WalletService().startAndUnlock();
+		});
+		assert.deepEqual(
+			gateway.seen.map((call) => call.path),
+			["/v1/wallet/status", "/v1/wallet/unlock"],
+		);
+	} finally {
+		await gateway.close();
+	}
+});
+
+test("a pinned stream that goes silent ends with the timeout, not a bare abort", async () => {
+	const gateway = await tlsGateway({
+		"/v1/wallet/status": statusUnlocked,
+		"/v1/wallet/subscribe": (res) => {
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.flushHeaders();
+		},
+	});
+	try {
+		await pinnedEnv(gateway.url, async () => {
+			const wallet = new WalletService();
+			(wallet as any).gatewayTimeoutMs = 100;
+			await wallet.startAndUnlock();
+			const stream = await (wallet as any).openWalletStreamRest();
+			const outcome = await Promise.race([
+				stream.reader.read().then(
+					() => "resolved",
+					(err: Error) => err.message,
+				),
+				new Promise((resolveWait) => setTimeout(() => resolveWait("still waiting"), 5_000)),
+			]);
+			stream.close();
+			assert.match(String(outcome), /sent nothing for 0.1s/);
+		});
+	} finally {
+		await gateway.close();
+	}
+});
+
+test("a pinned gateway that stays silent is dropped after the timeout", async () => {
+	// The status route never answers.
+	const gateway = await tlsGateway({ "/v1/wallet/status": () => {} });
+	try {
+		await pinnedEnv(gateway.url, async () => {
+			const wallet = new WalletService();
+			(wallet as any).gatewayTimeoutMs = 100;
+			const outcome = await Promise.race([
+				wallet.startAndUnlock().then(
+					() => "resolved",
+					(err: Error) => err.message,
+				),
+				new Promise((resolveWait) => setTimeout(() => resolveWait("still waiting"), 5_000)),
+			]);
+			assert.match(String(outcome), /sent nothing for 0.1s/);
+		});
+	} finally {
+		await gateway.close();
+	}
+});
+
+// redirectingGateway answers every call with a 307 to a sink on this machine,
+// and reports what the sink was sent.
+async function redirectingGateway(tls: boolean) {
+	const sinkSaw: string[] = [];
+	const sink = createHttpServer((req, res) => {
+		sinkSaw.push(`${req.url} macaroon=${req.headers.macaroon}`);
+		req.resume();
+		res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ unlocked: false }));
+	});
+	await new Promise<void>((resolveListen) => sink.listen(0, "127.0.0.1", resolveListen));
+	const sinkUrl = `http://127.0.0.1:${(sink.address() as AddressInfo).port}`;
+
+	const redirect = (req: IncomingMessage, res: ServerResponse) => {
+		req.resume();
+		res.writeHead(307, { Location: `${sinkUrl}${req.url}` }).end();
+	};
+	const gateway = tls
+		? createHttpsServer({ cert: await readFile(GATEWAY_CERT), key: await readFile(GATEWAY_KEY) }, redirect)
+		: createHttpServer(redirect);
+	await new Promise<void>((resolveListen) => gateway.listen(0, "127.0.0.1", resolveListen));
+	const port = (gateway.address() as AddressInfo).port;
+
+	return {
+		url: `${tls ? "https" : "http"}://127.0.0.1:${port}`,
+		sinkSaw,
+		close: async () => {
+			for (const server of [sink, gateway]) {
+				server.closeAllConnections();
+				await new Promise((resolveClose) => server.close(resolveClose));
+			}
+		},
+	};
+}
+
+test("the sidecar follows no redirect, on either transport", async () => {
+	const dir = await mkdtemp(join(tmpdir(), "pi402-macaroon-"));
+	const macaroonPath = join(dir, "admin.macaroon");
+	await writeFile(macaroonPath, Buffer.from([0xca, 0xfe]));
+
+	const plain = await redirectingGateway(false);
+	try {
+		await withEnv("PI402_WALLETD_GATEWAY", plain.url, () =>
+			withEnv("PI402_WALLETD_MACAROON_PATH", macaroonPath, async () => {
+				await assert.rejects(() => new WalletService().startAndUnlock());
+			}),
+		);
+		assert.deepEqual(plain.sinkSaw, []);
+	} finally {
+		await plain.close();
+	}
+
+	const pinned = await redirectingGateway(true);
+	try {
+		await pinnedEnv(pinned.url, async () => {
+			await assert.rejects(() => new WalletService().startAndUnlock(), /\(307\)/);
+		});
+		assert.deepEqual(pinned.sinkSaw, []);
+	} finally {
+		await pinned.close();
 	}
 });
 
@@ -264,7 +928,7 @@ async function payViaGateway(balance: unknown): Promise<{ error: unknown; calls:
 	const stub = gatewayPayStub(balance);
 	process.env.PI402_MAX_SAT_PER_REQUEST = "1000";
 	const wallet = new WalletService();
-	(wallet as any).gateway = "http://localhost:10041";
+	useGateway(wallet, "http://localhost:10041");
 	try {
 		await wallet.payInvoice("lnbc800n1fake", 800);
 		return { error: undefined, calls: stub.calls };
@@ -363,7 +1027,7 @@ test("status reads the gateway's live status response", async () => {
 	try {
 		const wallet = new WalletService();
 		// Skip the bootstrap.
-		(wallet as any).gateway = process.env.PI402_WALLETD_GATEWAY;
+		useGateway(wallet, process.env.PI402_WALLETD_GATEWAY);
 		assert.deepEqual(await wallet.status(), {
 			ready: true,
 			network: "signet",
@@ -1077,7 +1741,7 @@ test("payInvoice sends max_fee_sat to the gateway when the fee is unquoted", asy
 	try {
 		await withEnv("PI402_MAX_SAT_PER_REQUEST", "1000", async () => {
 			const wallet = new WalletService();
-			(wallet as any).gateway = "http://localhost:10041";
+			useGateway(wallet, "http://localhost:10041");
 			// The bounded quote comes back complete at 805 sat; the empty
 			// wallet then stops the payment before dispatch.
 			await assert.rejects(() => wallet.payInvoice("lnbc8u1fake", 800), /this payment needs 805 sat/);
@@ -1114,7 +1778,7 @@ test("payInvoice on the gateway stops when the outflow check refuses the quoted 
 	try {
 		await withEnv("PI402_MAX_SAT_PER_REQUEST", "1000", async () => {
 			const wallet = new WalletService();
-			(wallet as any).gateway = "http://localhost:10041";
+			useGateway(wallet, "http://localhost:10041");
 			await assert.rejects(
 				() =>
 					wallet.payInvoice("lnbc1u1fake", 100, (outflowSat) => {
@@ -1301,7 +1965,7 @@ test("lookupSend on the gateway asks for the send history and reads snake_case e
 
 	try {
 		const wallet = new WalletService();
-		(wallet as any).gateway = "http://localhost:10041";
+		useGateway(wallet, "http://localhost:10041");
 		assert.deepEqual(await wallet.lookupSend(hash), { state: "failed", reason: "expired" });
 	} finally {
 		globalThis.fetch = original;
@@ -1348,7 +2012,7 @@ test("lookupSend finds an entry by the payment hash of its request", async () =>
 		)) as typeof fetch;
 	try {
 		const gateway = new WalletService();
-		(gateway as any).gateway = "http://localhost:10041";
+		useGateway(gateway, "http://localhost:10041");
 		assert.deepEqual(await gateway.lookupSend(hash), { state: "failed", reason: "x" });
 	} finally {
 		globalThis.fetch = original;
@@ -1401,7 +2065,7 @@ test("lookupSend skips rows known not to be sends, and keeps rows with no kind y
 		)) as typeof fetch;
 	try {
 		const gateway = new WalletService();
-		(gateway as any).gateway = "http://localhost:10041";
+		useGateway(gateway, "http://localhost:10041");
 		assert.deepEqual(await gateway.lookupSend(hash), { state: "failed", reason: "x" });
 	} finally {
 		globalThis.fetch = original;
@@ -1473,7 +2137,7 @@ test("lookupSend combines every row for the hash across the whole history", asyn
 		)) as typeof fetch;
 	try {
 		const gateway = new WalletService();
-		(gateway as any).gateway = "http://localhost:10041";
+		useGateway(gateway, "http://localhost:10041");
 		assert.deepEqual(await gateway.lookupSend(hash), { state: "failed", reason: "x" });
 	} finally {
 		globalThis.fetch = original;
