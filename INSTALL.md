@@ -165,7 +165,7 @@ Inside Pi:
 /deposit        an on-chain boarding address
 /balance        confirmed and pending balance
 /send <invoice> pay a Lightning invoice from the wallet, after you confirm
-/wallet         network, spendable, arriving and outgoing sats, and a next step
+/wallet         network, spendable, arriving and outgoing sats, when funds expire, and a next step
 /receipts       every payment made: count, all-time sats, and today's sats
 ```
 
@@ -177,6 +177,22 @@ fund is the most the agent can ever spend.
 `PI402_MAX_SAT_PER_SEND` (25,000 sat by default, fee included), and asks for an
 explicit yes on the total before any sats move. The agent has no tool that
 sends, and a `/send` does not count against the daily buying cap.
+
+### Batch expiry
+
+Funds in the wallet sit in batches, and each batch has an expiry height. The
+wallet moves funds into a new batch on its own, at no fee, no earlier than the
+operator's free-refresh window for that batch opens. It may start later, at
+its own refresh target. It does this only while Pi is running, since the
+embedded wallet runs inside Pi.
+
+Check `/wallet` for the date to open Pi by. Its `expires` line shows the
+earliest batch's expiry height and a rough date, and its `refresh` line says
+from about when the wallet can refresh it. Open Pi from about then and keep it
+open until `/wallet` shows a later expiry: the `expires` line moves to a later
+block once the refresh is done. When Pi starts, it warns once a batch is
+inside the window or close to its expiry. Keep the balance to what you plan to
+spend soon.
 
 ## Configure and use
 

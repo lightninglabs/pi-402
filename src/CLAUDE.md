@@ -28,6 +28,11 @@ model provider backed by an embedded Wavelength wallet.
   funding paths: `/fund <sats>` returns a BOLT11 invoice (wallet `receive`,
   settled through an inbound swap in seconds), `/deposit` returns an on-chain
   boarding address (a confirmation plus an Ark round before it is spendable).
+  `/wallet` also shows when the earliest batch expires.
+- `expiry.ts`: reads `WalletService.vtxoExpiry()` (getInfo plus the list
+  verb's vtxos view) into the earliest batch expiry, and decides when the
+  session-start notice shows: inside the operator's free-refresh window or
+  within `EXPIRY_NOTICE_HORIZON_BLOCKS`, whichever comes first.
 
 ## Invariants
 

@@ -128,7 +128,7 @@ it does not expire. A seller without a `models` list keeps the built-in list.
 Wallet commands:
 
 ```
-/wallet        show the network and spendable, arriving and outgoing sats
+/wallet        show the network, spendable, arriving and outgoing sats, and when funds expire
 /fund <sats>   show a Lightning invoice to fund the wallet (settles in seconds)
 /deposit       show an on-chain boarding address to fund the wallet
 /balance       show confirmed balance
@@ -138,7 +138,8 @@ Wallet commands:
 `/fund` is the path to use. It mints a BOLT11 invoice that you pay from the
 [Wavelength](https://wavelength.money) app on your phone, and the sats land in
 seconds through an inbound swap. The wallet is an Ark wallet, so there are no
-channels to open, no inbound liquidity to source, and nothing to keep online.
+channels to open and no inbound liquidity to source. It does need Pi opened
+now and then; see [The wallet](#the-wallet).
 
 Whatever you fund is the ceiling on what the agent can ever spend, which is a
 more comfortable thing to hand an autonomous process than a card.
@@ -154,6 +155,15 @@ must be set to a secret of your own, and a new wallet will not write a plaintext
 seed unless you either restore words you already hold with
 `PI402_WALLET_MNEMONIC` or accept the plaintext file with
 `PI402_ALLOW_PLAINTEXT_SEED=1`.
+
+Funds in the wallet sit in batches, and each batch has an expiry. The wallet
+moves funds into a new batch on its own, but only while Pi is running, and no
+earlier than the operator's free-refresh window for that batch opens. Check
+`/wallet` for the date to open Pi by: its `refresh` line says from about when
+the wallet can refresh. Open Pi from about then and keep it open until
+`/wallet` shows a later expiry. Pi also says so when it starts, once a batch is
+inside the window or close to its expiry. Keep the balance to what you plan to
+spend soon.
 
 Two overrides exist. `PI402_WASM_DIR` points at a different WASM bundle than the
 bundled one, for example a fresh build from Wavelength. `PI402_WALLETD_GATEWAY`

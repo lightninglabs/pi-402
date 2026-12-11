@@ -26,6 +26,8 @@ Ships as a single extension — Pi core is not modified.
   the paid-token cache and the append-only payment receipt ledger.
 - `src/commands.ts` — `/wallet`, `/deposit`, `/fund`, `/balance`, `/receipts`
   slash commands.
+- `src/expiry.ts`: when the earliest VTXO batch expires, the session-start
+  notice and the `/wallet` lines (`EXPIRY_NOTICE_HORIZON_BLOCKS`).
 - `scripts/stage-wasm.sh` — copies a built Wavelength `bin/wasm` into `./wasm`
   (git-ignored, shipped in the npm package) and writes `wasm/package.json`
   with `{"type":"commonjs"}`; `--verify` is the `prepublishOnly` guard.
@@ -67,6 +69,11 @@ Ships as a single extension — Pi core is not modified.
   fails loudly if it does. `PI402_WASM_DIR` overrides the bundled copy.
 - The embedded daemon logs errors only unless `PI402_DEBUG_LEVEL` says
   otherwise, since its output would otherwise draw over Pi's TUI.
+- The wallet refreshes its VTXOs into a new batch only while Pi runs, and
+  automatically no earlier than the operator's free-refresh window opens.
+  `session_start` warns once a batch is inside that window or within
+  `EXPIRY_NOTICE_HORIZON_BLOCKS` of its expiry, and `/wallet` shows the dates.
+  pi-402 does not trigger a refresh itself: the WASM bridge has no refresh verb.
 - There is no hosted seller. Users point `L402_PROXY_URL` at an aperture they
   or a provider run.
 - `MockInvoicePayer` (`PI402_MOCK_PAYER=1`) exercises the buyer loop without
