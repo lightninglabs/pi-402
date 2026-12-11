@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import nodeFs, { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -113,6 +114,21 @@ export function parseWalletStatus(raw: any): WalletStatus {
 // PREIMAGE_TIMEOUT_MS bounds how long a send may take to settle before the
 // payer gives up. Ark↔Lightning swaps take seconds; minutes means stuck.
 const PREIMAGE_TIMEOUT_MS = 120_000;
+
+// SendLookup is what the wallet knows about one outbound payment, found by
+// its payment hash in the wallet's activity history. "absent" means the
+// whole history was read and the payment is not in it.
+export type SendLookup =
+	| { state: "settled"; preimageHex: string }
+	| { state: "failed"; reason: string }
+	| { state: "pending" }
+	| { state: "absent" };
+
+// LOOKUP_PAGE_LIMIT and LOOKUP_MAX_PAGES bound how much activity history
+// lookupSend reads. A payment being looked up is recent, so it sits near the
+// top of the newest-first feed.
+const LOOKUP_PAGE_LIMIT = 100;
+const LOOKUP_MAX_PAGES = 10;
 
 // WALLET_READY_TIMEOUT_MS bounds the wait for the embedded daemon to finish
 // bringing up the actors behind an unlocked wallet, and WALLET_READY_POLL_MS
@@ -445,6 +461,70 @@ export class WalletService {
 		} finally {
 			handle.close();
 		}
+	}
+
+	// lookupSend finds an outbound payment in the wallet's activity history by
+	// its payment hash, to learn what became of a payment whose outcome was
+	// unknown when payInvoice gave up on it. The same invoice can be sent
+	// more than once, so it reads every row for the hash and combines them
+	// (combineSendRows). It reads the newest-first feed a bounded number of
+	// pages; a history it cannot read to the end in that many, or a page that
+	// says there is more without saying where, ends nothing short of a
+	// settle, so a short read never clears a payment. The feed is not
+	// narrowed to sends by the wallet, so a row it has not classified yet is
+	// still found; rows known not to be the payment itself are skipped here.
+	async lookupSend(paymentHash: string): Promise<SendLookup> {
+		const wanted = paymentHash.toLowerCase();
+		const rows: SendLookup[] = [];
+		let complete = false;
+		let cursor = "";
+		for (let page = 0; page < LOOKUP_MAX_PAGES; page++) {
+			let entries: any[];
+			let hasMore: boolean;
+			let nextCursor: string;
+			if (this.gateway) {
+				const res = await this.rest("/v1/wallet/list", {
+					view: "LIST_VIEW_ACTIVITY",
+					limit: LOOKUP_PAGE_LIMIT,
+					cursor,
+				});
+				entries = activityEntries(res?.activity, "entries");
+				hasMore = Boolean(res.activity.has_more);
+				nextCursor = String(res.activity.next_cursor ?? "");
+			} else {
+				const res = await this.requireCall()("list", {
+					View: "activity",
+					Limit: LOOKUP_PAGE_LIMIT,
+					Cursor: cursor,
+				});
+				entries = activityEntries(res?.Activity, "Entries");
+				hasMore = Boolean(res.Activity.HasMore);
+				nextCursor = String(res.Activity.NextCursor ?? "");
+			}
+
+			for (const entry of entries) {
+				const found = sendLookupFromEntry(entry, wanted);
+				if (found?.state === "settled") {
+					// A verified preimage settles it whatever later pages
+					// hold, so stop before a failed page can hide it.
+					return found;
+				}
+				if (found) {
+					rows.push(found);
+				}
+			}
+
+			if (!hasMore) {
+				complete = true;
+				break;
+			}
+			if (nextCursor === "") {
+				break;
+			}
+			cursor = nextCursor;
+		}
+
+		return combineSendRows(rows, complete);
 	}
 
 	// confirmedBalanceSat returns the spendable wallet balance in sats. It
@@ -1115,6 +1195,95 @@ export function assertCanAfford(funds: { confirmedSat: number; arrivingSat: numb
 	throw new Error(
 		`pi-402: the wallet's available balance is ${formatSat(funds.confirmedSat)} sat, but this payment needs ${formatSat(outflowSat)} sat. ${next}`,
 	);
+}
+
+// activityEntries reads the entries of an activity page. A page that is not
+// there at all is an answer this code does not understand, and throws: read
+// as an empty history it would report a payment absent and clear it.
+function activityEntries(activity: any, field: string): any[] {
+	if (activity === null || typeof activity !== "object") {
+		throw new Error("wallet list returned no activity page");
+	}
+	const entries = activity[field] ?? [];
+	if (!Array.isArray(entries)) {
+		throw new Error("wallet list returned an unreadable activity page");
+	}
+	return entries;
+}
+
+// NOT_SEND_KINDS are the entry kinds, from either backend, that are known not
+// to be an outbound payment.
+const NOT_SEND_KINDS = new Set([
+	"receive",
+	"deposit",
+	"exit",
+	"ENTRY_KIND_RECV",
+	"ENTRY_KIND_DEPOSIT",
+	"ENTRY_KIND_EXIT",
+]);
+
+// CREDIT_TOPUP_PHASE is the phase label the wallet puts on the transfer that
+// funds server credit for a payment. That row has the payment's hash but is
+// not the payment, and never has its preimage.
+const CREDIT_TOPUP_PHASE = "credit_topup";
+
+// combineSendRows combines every history row found for one payment hash. A
+// row whose preimage hashes to the payment proves it settled. Otherwise any
+// row still pending, or a history not read to the end, keeps the payment
+// pending: an earlier send of the same invoice may still be paying. It is
+// failed only when every row found failed, and absent only when the whole
+// history has no row for it.
+function combineSendRows(rows: SendLookup[], complete: boolean): SendLookup {
+	const settled = rows.find((row) => row.state === "settled");
+	if (settled) {
+		return settled;
+	}
+	if (!complete || rows.some((row) => row.state === "pending")) {
+		return { state: "pending" };
+	}
+	return rows.find((row) => row.state === "failed") ?? { state: "absent" };
+}
+
+// sendLookupFromEntry classifies one activity entry, from either backend,
+// against the payment hash being looked up (lowercase). It returns undefined
+// for an entry about some other payment. The hash is read from the entry's
+// progress, or from the Lightning request that created it, whichever the
+// wallet has filled in. A row whose kind is known and is not a send (a
+// receive, deposit or exit), and a credit top-up row, are skipped; a row with
+// no kind yet is kept. As in the preimage wait, a send whose preimage hashes
+// to the payment has settled: only the payee's node can reveal it. A receive
+// has one too, which is why receives are skipped. A preimage that does not
+// hash to the payment proves nothing, so that row reads as pending.
+function sendLookupFromEntry(entry: any, paymentHash: string): SendLookup | undefined {
+	if (NOT_SEND_KINDS.has(String(entry?.Kind ?? entry?.kind ?? ""))) {
+		return undefined;
+	}
+	const progress = entry?.Progress ?? entry?.progress;
+	if (String(progress?.PhaseLabel ?? progress?.phase_label ?? "") === CREDIT_TOPUP_PHASE) {
+		return undefined;
+	}
+	const hashes = [
+		progress?.PaymentHash,
+		progress?.payment_hash,
+		entry?.Request?.PaymentHash,
+		entry?.request?.lightning_invoice?.payment_hash,
+	];
+	if (!hashes.some((hash) => typeof hash === "string" && hash.toLowerCase() === paymentHash)) {
+		return undefined;
+	}
+
+	const status = String(entry?.Status ?? entry?.status ?? "");
+	if (status === "failed" || status === "ENTRY_STATUS_FAILED") {
+		return { state: "failed", reason: String(entry?.FailureReason ?? entry?.failure_reason ?? "unknown") };
+	}
+	const preimage = String(progress?.Preimage ?? progress?.preimage ?? "");
+	if (/^[0-9a-f]{64}$/i.test(preimage)) {
+		const hash = createHash("sha256").update(Buffer.from(preimage, "hex")).digest("hex");
+		if (hash === paymentHash) {
+			return { state: "settled", preimageHex: preimage };
+		}
+	}
+	return { state: "pending" };
 }
 
 // NdjsonFramer reassembles newline-delimited JSON lines from a stream of text

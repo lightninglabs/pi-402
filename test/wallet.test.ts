@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1209,4 +1210,272 @@ test("payInvoice stops when the outflow check refuses the quoted total", async (
 			["prepareSend"],
 		);
 	});
+});
+
+// lookupSend reads the wallet's send history to learn what became of a payment
+// whose preimage wait gave up. The WASM bridge pages by cursor, newest first.
+// PAID_HASH is the payment hash of PAID_PREIMAGE, so a history row holding
+// both proves a settle.
+const PAID_PREIMAGE = "11".repeat(32);
+const PAID_HASH = createHash("sha256").update(Buffer.from(PAID_PREIMAGE, "hex")).digest("hex");
+
+test("lookupSend classifies the wallet's send history by payment hash", async () => {
+	const hash = PAID_HASH;
+	const requests: Record<string, any>[] = [];
+	const pages: Record<string, unknown> = {
+		"": {
+			Activity: {
+				Entries: [{ Progress: { PaymentHash: "cd".repeat(32), Preimage: "ee".repeat(32) }, Status: "complete" }],
+				HasMore: true,
+				NextCursor: "p2",
+			},
+		},
+		p2: {
+			Activity: {
+				Entries: [{ Progress: { PaymentHash: hash.toUpperCase(), Preimage: "11".repeat(32) }, Status: "complete" }],
+				HasMore: false,
+			},
+		},
+	};
+	const wallet = new WalletService();
+	(wallet as any).call = async (method: string, req: any) => {
+		assert.equal(method, "list");
+		requests.push(req);
+		return pages[req.Cursor];
+	};
+
+	assert.deepEqual(await wallet.lookupSend(hash), { state: "settled", preimageHex: "11".repeat(32) });
+	assert.deepEqual(requests[0], { View: "activity", Limit: 100, Cursor: "" });
+	assert.equal(requests[1]?.Cursor, "p2");
+
+	// The whole history was read and the payment is not in it.
+	assert.deepEqual(await wallet.lookupSend("99".repeat(32)), { state: "absent" });
+});
+
+test("lookupSend reads a failed or unsettled send, and a history it cannot finish, as such", async () => {
+	const hash = PAID_HASH;
+	const answer = (entries: unknown[], hasMore = false) => {
+		const wallet = new WalletService();
+		(wallet as any).call = async () => ({ Activity: { Entries: entries, HasMore: hasMore, NextCursor: "next" } });
+		return wallet;
+	};
+
+	assert.deepEqual(
+		await answer([{ Progress: { PaymentHash: hash }, Status: "failed", FailureReason: "no route" }]).lookupSend(hash),
+		{ state: "failed", reason: "no route" },
+	);
+	assert.deepEqual(await answer([{ Progress: { PaymentHash: hash }, Status: "pending" }]).lookupSend(hash), {
+		state: "pending",
+	});
+
+	// Ten full pages without the payment: it may be further back, so it is
+	// not reported absent.
+	assert.deepEqual(await answer([], true).lookupSend(hash), { state: "pending" });
+
+	// A page that says there is more but gives no cursor to read it: the
+	// history was not read to the end.
+	const noCursor = new WalletService();
+	(noCursor as any).call = async () => ({ Activity: { Entries: [], HasMore: true, NextCursor: "" } });
+	assert.deepEqual(await noCursor.lookupSend(hash), { state: "pending" });
+});
+
+test("lookupSend on the gateway asks for the send history and reads snake_case entries", async () => {
+	const hash = PAID_HASH;
+	const bodies: any[] = [];
+	const original = globalThis.fetch;
+	globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+		assert.equal(new URL(String(url)).pathname, "/v1/wallet/list");
+		bodies.push(JSON.parse(String(init?.body)));
+		return new Response(
+			JSON.stringify({
+				activity: {
+					entries: [
+						{ status: "ENTRY_STATUS_FAILED", failure_reason: "expired", progress: { payment_hash: hash } },
+					],
+					has_more: false,
+				},
+			}),
+			{ status: 200 },
+		);
+	}) as typeof fetch;
+
+	try {
+		const wallet = new WalletService();
+		(wallet as any).gateway = "http://localhost:10041";
+		assert.deepEqual(await wallet.lookupSend(hash), { state: "failed", reason: "expired" });
+	} finally {
+		globalThis.fetch = original;
+	}
+	assert.deepEqual(bodies, [{ view: "LIST_VIEW_ACTIVITY", limit: 100, cursor: "" }]);
+});
+
+// A reply without an activity page is not an empty history: read as one, it
+// would report the payment absent and clear a payment that may still settle.
+test("lookupSend refuses a reply it cannot read rather than report the payment absent", async () => {
+	for (const reply of [{}, null, { Activity: { Entries: "nope" } }]) {
+		const wallet = new WalletService();
+		(wallet as any).call = async () => reply;
+		await assert.rejects(() => wallet.lookupSend("ab".repeat(32)), /activity page/, JSON.stringify(reply));
+	}
+});
+
+// The wallet fills in an entry's progress when its backing subsystem reports
+// one; the Lightning request that created the entry names the hash too.
+test("lookupSend finds an entry by the payment hash of its request", async () => {
+	const hash = PAID_HASH;
+	const wasm = new WalletService();
+	(wasm as any).call = async () => ({
+		Activity: { Entries: [{ Status: "pending", Request: { Type: "lightning", PaymentHash: hash } }], HasMore: false },
+	});
+	assert.deepEqual(await wasm.lookupSend(hash), { state: "pending" });
+
+	const original = globalThis.fetch;
+	globalThis.fetch = (async () =>
+		new Response(
+			JSON.stringify({
+				activity: {
+					entries: [
+						{
+							status: "ENTRY_STATUS_FAILED",
+							failure_reason: "x",
+							request: { lightning_invoice: { payment_hash: hash } },
+						},
+					],
+					has_more: false,
+				},
+			}),
+			{ status: 200 },
+		)) as typeof fetch;
+	try {
+		const gateway = new WalletService();
+		(gateway as any).gateway = "http://localhost:10041";
+		assert.deepEqual(await gateway.lookupSend(hash), { state: "failed", reason: "x" });
+	} finally {
+		globalThis.fetch = original;
+	}
+});
+
+// A receive for the same hash has a preimage too; it is not the send.
+test("lookupSend skips rows known not to be sends, and keeps rows with no kind yet", async () => {
+	const hash = PAID_HASH;
+	const preimage = "11".repeat(32);
+	for (const kind of ["receive", "deposit", "exit"]) {
+		const wallet = new WalletService();
+		(wallet as any).call = async () => ({
+			Activity: {
+				Entries: [{ Kind: kind, Status: "complete", Progress: { PaymentHash: hash, Preimage: preimage } }],
+				HasMore: false,
+			},
+		});
+		assert.deepEqual(await wallet.lookupSend(hash), { state: "absent" }, kind);
+	}
+
+	const unclassified = new WalletService();
+	(unclassified as any).call = async () => ({
+		Activity: { Entries: [{ Status: "pending", Progress: { PaymentHash: hash } }], HasMore: false },
+	});
+	assert.deepEqual(await unclassified.lookupSend(hash), { state: "pending" });
+
+	const original = globalThis.fetch;
+	globalThis.fetch = (async () =>
+		new Response(
+			JSON.stringify({
+				activity: {
+					entries: [
+						...["ENTRY_KIND_RECV", "ENTRY_KIND_DEPOSIT", "ENTRY_KIND_EXIT"].map((kind) => ({
+							kind,
+							status: "ENTRY_STATUS_COMPLETE",
+							progress: { payment_hash: hash, preimage },
+						})),
+						{
+							kind: "ENTRY_KIND_SEND",
+							status: "ENTRY_STATUS_FAILED",
+							failure_reason: "x",
+							progress: { payment_hash: hash },
+						},
+					],
+					has_more: false,
+				},
+			}),
+			{ status: 200 },
+		)) as typeof fetch;
+	try {
+		const gateway = new WalletService();
+		(gateway as any).gateway = "http://localhost:10041";
+		assert.deepEqual(await gateway.lookupSend(hash), { state: "failed", reason: "x" });
+	} finally {
+		globalThis.fetch = original;
+	}
+});
+
+// The same invoice can be sent more than once, and a credit top-up row has
+// the payment's hash too. Every row for the hash counts, not just the first.
+test("lookupSend combines every row for the hash across the whole history", async () => {
+	const hash = PAID_HASH;
+	const pages = (...pages: unknown[][]) => {
+		const wallet = new WalletService();
+		(wallet as any).call = async (_method: string, req: any) => {
+			const at = req.Cursor === "" ? 0 : Number(req.Cursor);
+			const more = at + 1 < pages.length;
+			return { Activity: { Entries: pages[at], HasMore: more, NextCursor: more ? String(at + 1) : "" } };
+		};
+		return wallet;
+	};
+	const failed = { Progress: { PaymentHash: hash }, Status: "failed", FailureReason: "no route" };
+	const paying = { Progress: { PaymentHash: hash }, Status: "pending" };
+	const paid = { Progress: { PaymentHash: hash, Preimage: PAID_PREIMAGE }, Status: "complete" };
+
+	// A newer failed send does not speak for an older one still paying.
+	assert.deepEqual(await pages([failed, paying]).lookupSend(hash), { state: "pending" });
+	assert.deepEqual(await pages([failed], [paying]).lookupSend(hash), { state: "pending" });
+	// A settle further back is found behind newer rows.
+	assert.deepEqual(await pages([failed, paying], [paid]).lookupSend(hash), {
+		state: "settled",
+		preimageHex: PAID_PREIMAGE,
+	});
+	// Failed only when every row failed and the history was read to the end.
+	assert.deepEqual(await pages([failed], [failed]).lookupSend(hash), { state: "failed", reason: "no route" });
+	const unfinished = new WalletService();
+	(unfinished as any).call = async () => ({ Activity: { Entries: [failed], HasMore: true, NextCursor: "" } });
+	assert.deepEqual(await unfinished.lookupSend(hash), { state: "pending" });
+
+	// A settle is returned before a later page that fails can hide it.
+	const flaky = new WalletService();
+	(flaky as any).call = async (_method: string, req: any) => {
+		if (req.Cursor !== "") {
+			throw new Error("page unavailable");
+		}
+		return { Activity: { Entries: [paid], HasMore: true, NextCursor: "1" } };
+	};
+	assert.deepEqual(await flaky.lookupSend(hash), { state: "settled", preimageHex: PAID_PREIMAGE });
+
+	// A preimage that does not hash to the payment proves nothing.
+	const wrong = { Progress: { PaymentHash: hash, Preimage: "22".repeat(32) }, Status: "complete" };
+	assert.deepEqual(await pages([wrong]).lookupSend(hash), { state: "pending" });
+
+	// A credit top-up row is not the payment.
+	const topup = { Progress: { PaymentHash: hash, PhaseLabel: "credit_topup" }, Status: "pending" };
+	assert.deepEqual(await pages([topup, failed]).lookupSend(hash), { state: "failed", reason: "no route" });
+
+	const original = globalThis.fetch;
+	globalThis.fetch = (async () =>
+		new Response(
+			JSON.stringify({
+				activity: {
+					entries: [
+						{ status: "ENTRY_STATUS_PENDING", progress: { payment_hash: hash, phase_label: "credit_topup" } },
+						{ status: "ENTRY_STATUS_FAILED", failure_reason: "x", progress: { payment_hash: hash } },
+					],
+					has_more: false,
+				},
+			}),
+			{ status: 200 },
+		)) as typeof fetch;
+	try {
+		const gateway = new WalletService();
+		(gateway as any).gateway = "http://localhost:10041";
+		assert.deepEqual(await gateway.lookupSend(hash), { state: "failed", reason: "x" });
+	} finally {
+		globalThis.fetch = original;
+	}
 });
