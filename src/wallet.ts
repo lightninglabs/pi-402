@@ -342,6 +342,10 @@ export class WalletService {
 	// checkOutflow, when given, is called with the quoted total before the
 	// payment is dispatched, so the daily cap is held to the same total; it
 	// refuses by throwing.
+	//
+	// Once the send is dispatched, a failure other than the wallet marking the
+	// send failed throws PaymentOutcomeUnknownError: the money may still move,
+	// and the caller must not pay again for the same request.
 	async payInvoice(invoice: string, _amountSat: number, checkOutflow?: OutflowCheck): Promise<PayResult> {
 		return this.payWithCeiling(invoice, maxSatPerRequest(), "PI402_MAX_SAT_PER_REQUEST", undefined, checkOutflow);
 	}
@@ -388,10 +392,16 @@ export class WalletService {
 			// missed settle would spin to the timeout and (with SDK retries
 			// disabled upstream) surface as a hard error rather than a second
 			// payment. Opening first closes that race.
+			//
+			// Once the send is dispatched, every failure other than the wallet
+			// marking it failed leaves the outcome unknown (afterDispatch).
+			const paymentHash = String(quote.payment_hash);
 			const stream = await this.openWalletStreamRest();
 			try {
-				await this.rest("/v1/wallet/send", { send_intent_id: quote.send_intent_id });
-				const preimageHex = await this.readPreimageRest(stream, String(quote.payment_hash));
+				const preimageHex = await afterDispatch(paymentHash, async () => {
+					await this.rest("/v1/wallet/send", { send_intent_id: quote.send_intent_id });
+					return this.readPreimageRest(stream, paymentHash);
+				});
 				return {
 					preimageHex,
 					amountPaidSat: outflow,
@@ -421,10 +431,13 @@ export class WalletService {
 
 		// Same ordering as the sidecar path: subscribe before sendPrepared so a
 		// fast settle cannot be missed.
+		const paymentHash = String(quote.PaymentHash);
 		const handle: SubscriptionHandle = await call("subscribe", { IncludeExisting: true });
 		try {
-			await call("sendPrepared", { SendIntentID: quote.SendIntentID });
-			const preimageHex = await this.readPreimageWasm(handle, String(quote.PaymentHash));
+			const preimageHex = await afterDispatch(paymentHash, async () => {
+				await call("sendPrepared", { SendIntentID: quote.SendIntentID });
+				return this.readPreimageWasm(handle, paymentHash);
+			});
 			return {
 				preimageHex,
 				amountPaidSat: outflow,
@@ -577,7 +590,7 @@ export class WalletService {
 					continue;
 				}
 				if (entry.Status === "failed") {
-					throw new Error(`send failed: ${entry.FailureReason ?? "unknown"}`);
+					throw new SendFailedError(entry.FailureReason ?? "unknown");
 				}
 				if (entry.Progress?.Preimage) {
 					return entry.Progress.Preimage;
@@ -1015,6 +1028,55 @@ function assertWithinCeiling(outflowSat: number, ceilingSat: number, envName: st
 	}
 }
 
+// SendFailedError is a send the wallet reported as failed. The wallet marks a
+// send failed only once it is terminal, so no money left for it.
+export class SendFailedError extends Error {
+	constructor(reason: string) {
+		super(`send failed: ${reason}`);
+		this.name = "SendFailedError";
+	}
+}
+
+// PaymentOutcomeUnknownError is a send that was dispatched and then neither
+// settled nor failed while we waited: the wait ran out, the activity stream
+// ended or gapped, or the dispatch call itself threw. The money may still
+// move, so the caller must not pay again for the same request.
+//
+// The message is read by people and by Pi's retry classifier, which restarts
+// a turn on error text it takes for a passing fault ("timed out", "timeout",
+// "terminated", "connection error", a bare 5xx-looking number, and so on). A
+// payment whose outcome is unknown must not be followed by another for the
+// same request, so the message avoids that vocabulary and names no amount.
+// The underlying error, which may say "timed out", is kept on cause only.
+export class PaymentOutcomeUnknownError extends Error {
+	readonly paymentHash: string;
+
+	constructor(paymentHash: string, cause?: unknown) {
+		super(
+			`pi-402: a Lightning payment (hash ${paymentHash}) was sent but has not settled, so money may be in ` +
+				"flight. Check your wallet before asking again.",
+			{ cause },
+		);
+		this.name = "PaymentOutcomeUnknownError";
+		this.paymentHash = paymentHash;
+	}
+}
+
+// afterDispatch runs the dispatch of a send and the wait for its preimage. A
+// failure the wallet reported as terminal passes through unchanged, since no
+// money moved. Anything else leaves the outcome unknown, and is rethrown as
+// PaymentOutcomeUnknownError.
+async function afterDispatch(paymentHash: string, work: () => Promise<string>): Promise<string> {
+	try {
+		return await work();
+	} catch (err) {
+		if (err instanceof SendFailedError) {
+			throw err;
+		}
+		throw new PaymentOutcomeUnknownError(paymentHash, err);
+	}
+}
+
 // SendDeclinedError is thrown by sendInvoice when the confirm callback refuses
 // the quoted payment, so the caller can tell a cancel from a failure.
 export class SendDeclinedError extends Error {
@@ -1109,7 +1171,7 @@ export function preimageFromFrame(frame: any, paymentHash: string): string | und
 		return undefined;
 	}
 	if (entry.status === "ENTRY_STATUS_FAILED") {
-		throw new Error(`send failed: ${entry.failure_reason ?? "unknown"}`);
+		throw new SendFailedError(entry.failure_reason ?? "unknown");
 	}
 	if (progress?.preimage) {
 		return progress.preimage;

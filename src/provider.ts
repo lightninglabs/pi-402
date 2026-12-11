@@ -21,6 +21,7 @@ import OpenAI from "openai";
 import { estimateTokens } from "./bundle.ts";
 import { mppIntents } from "./policy.ts";
 import type { ReceiptRecord } from "./store.ts";
+import { PaymentOutcomeUnknownError } from "./wallet.ts";
 
 export interface StreamDeps {
 	payer: InvoicePayer;
@@ -207,6 +208,13 @@ export function makeStreamSimple(deps: StreamDeps) {
 				}
 			};
 
+			// paymentHold is set when the paying fetch throws because a
+			// payment's outcome is unknown. Its message is what Pi must see,
+			// word for word: it is written so Pi's retry classifier leaves it
+			// alone, and the SDK swaps a fetch error whose cause says "timed
+			// out" for its own generic "Request timed out.", which Pi retries.
+			let paymentHold: Error | undefined;
+
 			try {
 				// The receipt adapter stamps each settled payment with the
 				// model it bought inference for. It is built per call, so
@@ -256,18 +264,28 @@ export function makeStreamSimple(deps: StreamDeps) {
 					apiKey: "unused",
 					// Scope the cached token to this model, so one model's
 					// paid bundle is never overwritten by another's payment.
-					fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
-						payingFetch(input, {
-							...init,
-							routeId: tokenRouteId(input, wireModel),
-						})) as typeof fetch,
+					fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+						try {
+							return await payingFetch(input, {
+								...init,
+								routeId: tokenRouteId(input, wireModel),
+							});
+						} catch (err) {
+							if (err instanceof PaymentOutcomeUnknownError) {
+								paymentHold = err;
+							}
+							throw err;
+						}
+					}) as typeof fetch,
 					// The paying fetch owns retry semantics: it runs the L402
 					// buyer loop and retries exactly once after payment. The
 					// SDK's default of two retries would re-enter payingFetch on
 					// any thrown error, and a throw after payment was dispatched
 					// (e.g. a preimage-wait timeout) would fetch a fresh 402 and
 					// pay a second time. Disable SDK retries so we never
-					// double-pay.
+					// double-pay. Pi restarts a failed turn on its own too,
+					// which is why a payment whose outcome is unknown surfaces
+					// through paymentHold below.
 					maxRetries: 0,
 				});
 
@@ -392,7 +410,8 @@ export function makeStreamSimple(deps: StreamDeps) {
 				// budget-policy rejections from the paying fetch) in a
 				// generic connection error; the cause carries the real story.
 				const cause = error instanceof Error && error.cause instanceof Error ? error.cause : undefined;
-				output.errorMessage = cause?.message ?? (error instanceof Error ? error.message : String(error));
+				output.errorMessage =
+					paymentHold?.message ?? cause?.message ?? (error instanceof Error ? error.message : String(error));
 				stream.push({
 					type: "error",
 					reason: output.stopReason as "error" | "aborted",

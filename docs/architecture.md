@@ -442,9 +442,9 @@ flowchart TD
     E --> F["sendPrepared(SendIntentID)"]
     F --> G["readPreimageWasm or readPreimageRest"]
     G -->|"entry for PaymentHash has Preimage"| H["return preimageHex, amountPaidSat = outflow"]
-    G -->|"Status failed"| Y["throw: send failed"]
-    G -->|"PREIMAGE_TIMEOUT_MS elapsed"| Z["throw: timed out waiting for preimage"]
-    G -->|"stream ends or gap frame"| W["throw: stream ended before preimage"]
+    G -->|"Status failed"| Y["throw SendFailedError"]
+    G -->|"PREIMAGE_TIMEOUT_MS elapsed"| Z["throw PaymentOutcomeUnknownError"]
+    G -->|"stream ends or gap frame"| W["throw PaymentOutcomeUnknownError"]
     H --> I["finally: close subscription"]
     Y --> I
     Z --> I
@@ -477,11 +477,20 @@ flowchart TD
    records as `paidSat`.
 5. **Close.** A `finally` block closes the subscription on every path.
 
-A timeout or a failed send does not mean no money moved: the send was already
-dispatched. The extension has no refund or reconciliation logic. The buyer loop
-does not retry after the throw, and the OpenAI SDK retries are disabled (see
-[The request pipeline](#the-request-pipeline)), so the failure surfaces to Pi as
-an error event.
+A send the wallet marks failed is terminal: no payment reached the seller, and
+it throws `SendFailedError`. Any other failure after dispatch (the wait runs
+out, the stream ends or gaps, or the dispatch call itself throws) does not mean
+no money moved, and throws `PaymentOutcomeUnknownError`, with the original
+error on `cause`. The buyer loop does not retry after the throw, and the OpenAI
+SDK retries are disabled (see [The request pipeline](#the-request-pipeline)),
+so the failure surfaces to Pi as an error event.
+
+Pi restarts a failed turn on error text that looks like a passing fault
+("timed out", "terminated", a bare 5xx number, and more). A payment whose
+outcome is unknown must not be followed by another for the same request, so
+`PaymentOutcomeUnknownError`'s message avoids all of that. The OpenAI SDK replaces a fetch error whose cause says "timed out"
+with its own "Request timed out.", so the provider keeps the error as it leaves
+the paying fetch (`paymentHold`) and reports that message to Pi word for word.
 
 `MockInvoicePayer` skips all of this: it returns a fixed 32-byte zero preimage
 and the stated amount.
