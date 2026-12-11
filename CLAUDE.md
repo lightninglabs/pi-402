@@ -28,7 +28,14 @@ Ships as a single extension — Pi core is not modified.
   slash commands.
 - `scripts/stage-wasm.sh` — copies a built Wavelength `bin/wasm` into `./wasm`
   (git-ignored, shipped in the npm package) and writes `wasm/package.json`
-  with `{"type":"commonjs"}`; `--verify` is the `prepublishOnly` guard.
+  with `{"type":"commonjs"}`. It checks the bundle against `wasm.lock` (the
+  pinned Wavelength commit and a SHA-256 per file) and refuses a mismatch
+  unless `--update-lock` re-pins; `--verify` is the `prepublishOnly` guard.
+- `scripts/build-wasm.sh`: builds the bundle at the pinned commit in a clean,
+  tag-free clone with the toolchain its `go.mod` names, so the hashes repeat.
+  It refuses a commit that is neither on Wavelength's `main` nor a `v*` tag.
+- `scripts/wasm-lock.ts`: reads the commit out of the binary's Go build info
+  and compares a bundle with `wasm.lock`; `wasm-lock-cli.ts` runs it.
 
 ## Relationships
 

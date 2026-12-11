@@ -52,14 +52,21 @@ pi install git:github.com/lightninglabs/pi-402
 ```
 
 A git checkout does not contain the wallet's WASM bundle. It is about 137 MB, so
-it ships in the npm package and not in the repository. After a git install, stage
-a bundle built from [Wavelength](https://github.com/lightninglabs/wavelength)
-(`make wasm-wallet` writes it to `bin/wasm`) into the package, or point
-`PI402_WASM_DIR` at it:
+it ships in the npm package and not in the repository. `wasm.lock` pins the
+[Wavelength](https://github.com/lightninglabs/wavelength) commit the bundle is
+built from and the SHA-256 of each file. After a git install, build that commit
+and stage it into the package:
 
 ```bash
-scripts/stage-wasm.sh /path/to/wavelength/bin/wasm   # copies into ./wasm
-# or, without copying anything:
+scripts/build-wasm.sh /tmp/pi402-wasm   # clones the pinned commit, runs make wasm-wallet
+scripts/stage-wasm.sh /tmp/pi402-wasm   # checks it against wasm.lock, copies into ./wasm
+```
+
+`stage-wasm.sh` refuses a bundle that does not match `wasm.lock`. To run a
+Wavelength build of your own instead, point `PI402_WASM_DIR` at it
+(`make wasm-wallet` writes it to `bin/wasm`):
+
+```bash
 export PI402_WASM_DIR=/path/to/wavelength/bin/wasm
 ```
 

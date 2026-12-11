@@ -199,12 +199,14 @@ The buyer loop reuses [`@lightninglabs/aperture-client`](https://github.com/ligh
 (`InvoicePayer`, budget policies), both from npm. INSTALL.md has a note on linking
 a local aperture-ts checkout instead.
 
-The WASM bundle is not in git. To work on the embedded wallet, build it with
-`make wasm-wallet` in Wavelength and run `scripts/stage-wasm.sh <path-to-bin/wasm>`.
-`npm publish` refuses to run unless that staged bundle is complete.
+The WASM bundle is not in git. `wasm.lock` pins the Wavelength commit it is built
+from and the SHA-256 of each file. To work on the embedded wallet, run
+`scripts/build-wasm.sh <dir>` to build that commit, then `scripts/stage-wasm.sh <dir>`.
+Staging, and `npm publish`, refuse a bundle that does not match the lock.
 
 ## Docs
 
+- [`RELEASING.md`](RELEASING.md): publishing a release from CI and moving the wallet pin.
 - [`docs/architecture.md`](docs/architecture.md): a map of the extension: components, request and payment pipelines, storage, and concurrency.
 - [`docs/l402-walletdk-inference-payments.md`](docs/l402-walletdk-inference-payments.md): end-to-end design of the extension.
 - [`docs/l402-protocol-extensions.md`](docs/l402-protocol-extensions.md): furthering L402 for metered / streaming inference: keep the macaroon + preimage atomic core, add the session economic model (verifiable receipts, HTLC-native refunds, a BOLT12 payment plane), informed by the Machine Payment Protocol.

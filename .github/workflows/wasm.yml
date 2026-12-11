@@ -1,0 +1,160 @@
+name: Wallet bundle
+
+# Builds the embedded wallet's WASM bundle at the Wavelength commit pinned in
+# wasm.lock and checks the bytes against the lock. On a version tag whose
+# commit is on main it then publishes the package, with that bundle, to npm
+# with provenance.
+#
+# Publishing needs an NPM_TOKEN secret in the npm-publish environment: a
+# granular npm access token with write access to @lightninglabs/pi-402 that
+# expires within 90 days. Without it the publish job stops before it runs
+# npm. RELEASING.md describes the environment settings and how to move to
+# npm trusted publishing, which needs no token.
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths:
+      - wasm.lock
+      - scripts/build-wasm.sh
+      - scripts/stage-wasm.sh
+      - scripts/wasm-lock*.ts
+      - .github/workflows/wasm.yml
+  pull_request:
+    paths:
+      - wasm.lock
+      - scripts/build-wasm.sh
+      - scripts/stage-wasm.sh
+      - scripts/wasm-lock*.ts
+      - .github/workflows/wasm.yml
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  # bundle has no secrets and no id-token. Everything that installs or runs
+  # third-party code (npm ci, the checks, the Go build) happens here.
+  bundle:
+    name: Check, build and verify the pinned bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: git checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Type check, lint and test
+        run: |
+          npx tsc --noEmit
+          npx biome check --error-on-warnings .
+          npm test
+
+      # Any Go will do: build-wasm.sh switches to the toolchain the pinned
+      # go.mod names, which the go command fetches and checks itself.
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build the pinned commit
+        run: scripts/build-wasm.sh "$RUNNER_TEMP/bin-wasm"
+
+      # Staging fails unless every file matches wasm.lock.
+      - name: Check the build against wasm.lock
+        run: |
+          scripts/stage-wasm.sh "$RUNNER_TEMP/bin-wasm"
+          scripts/stage-wasm.sh --verify
+          sha256sum wasm/*
+
+      - name: Keep the staged bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm
+          path: wasm/
+          if-no-files-found: error
+          retention-days: 7
+
+  # publish installs nothing. It checks the bundle against the wasm.lock of
+  # the tagged commit again before npm publish, so it does not have to trust
+  # the artifact. Its actions are pinned by commit.
+  publish:
+    name: Publish to npm
+    needs: bundle
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    permissions:
+      contents: read
+      # Lets npm sign the provenance statement for this run.
+      id-token: write
+    steps:
+      - name: git checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check the tagged commit is on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "tag $GITHUB_REF_NAME points at $GITHUB_SHA, which is not on main" >&2
+            exit 1
+          fi
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+
+      - name: Check the tag matches the package version
+        run: |
+          version="v$(node -p 'require("./package.json").version')"
+          if [[ "$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json $version" >&2
+            exit 1
+          fi
+
+      - name: Check the npm token is set
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
+            echo "NPM_TOKEN is not set in the npm-publish environment" >&2
+            exit 1
+          fi
+
+      - name: Fetch the checked bundle
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: wasm
+          path: wasm/
+
+      # Needs only node, no node_modules. npm publish runs it again through
+      # prepublishOnly.
+      - name: Check the bundle against wasm.lock
+        run: scripts/stage-wasm.sh --verify
+
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
