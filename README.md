@@ -199,9 +199,10 @@ The buyer loop reuses [`@lightninglabs/aperture-client`](https://github.com/ligh
 (`InvoicePayer`, budget policies), both from npm. INSTALL.md has a note on linking
 a local aperture-ts checkout instead.
 
-The WASM bundle is not in git. To work on the embedded wallet, build it with
-`make wasm-wallet` in Wavelength and run `scripts/stage-wasm.sh <path-to-bin/wasm>`.
-`npm publish` refuses to run unless that staged bundle is complete.
+The WASM bundle is not in git. `wasm.lock` pins the Wavelength commit it is built
+from and the SHA-256 of each file. To work on the embedded wallet, run
+`scripts/build-wasm.sh <dir>` to build that commit, then `scripts/stage-wasm.sh <dir>`.
+Staging, and `npm publish`, refuse a bundle that does not match the lock.
 
 ## Docs
 
