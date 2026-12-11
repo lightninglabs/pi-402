@@ -66,6 +66,10 @@ Ships as a single extension — Pi core is not modified.
   model. A call that reached a payment while another was buying sends its
   request again instead of paying the challenge it held, with the token
   bought if that purchase succeeded (`purchases.ts`).
+- A token no response has brought a chunk with (and then ended, or been
+  stopped by the user) is not paid for again while it is new
+  (`REFUSED_TOKEN_HOLD_MS`): the call ends with `SellerRefusedTokenError`,
+  which Pi does not retry.
 - Each invoice is sent at most once: a payment hash that already has a line
   in the receipt ledger, from any session or wallet, is refused before
   dispatch (`InvoiceReusedError`).

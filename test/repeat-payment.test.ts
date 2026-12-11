@@ -7,14 +7,20 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type TestContext, test } from "node:test";
-import { type AssistantMessage, retryAssistantCall } from "@earendil-works/pi-ai";
+import { type AssistantMessage, isRetryableAssistantError, retryAssistantCall } from "@earendil-works/pi-ai";
 import { encodeRequestObject, formatChallengeHeader } from "@lightninglabs/aperture-core/mpp";
 import OpenAI from "openai";
 import { MockInvoicePayer, WalletInvoicePayer } from "../src/payer.ts";
 import { PendingPayments } from "../src/pending.ts";
 import { buildBudgetPolicy } from "../src/policy.ts";
 import { makeStreamSimple } from "../src/provider.ts";
-import { MAX_RESENDS, PurchasedMeanwhile, ScopePurchases } from "../src/purchases.ts";
+import {
+	MAX_RESENDS,
+	PurchasedMeanwhile,
+	REFUSED_TOKEN_HOLD_MS,
+	ScopePurchases,
+	SellerRefusedTokenError,
+} from "../src/purchases.ts";
 import { FileCredentialStore, FileReceiptLog, FileTokenStore } from "../src/store.ts";
 import { WalletService } from "../src/wallet.ts";
 
@@ -24,52 +30,123 @@ const MODEL = "moonshotai/Kimi-K3";
 const preimage = (n: number) => n.toString(16).padStart(2, "0").repeat(32);
 const hashOf = (preimageHex: string) => createHash("sha256").update(Buffer.from(preimageHex, "hex")).digest("hex");
 
-// Seller plays aperture with prepaid bundles: a request with no credential,
-// or with one it does not take, gets a fresh L402 challenge with a new
-// macaroon; a request with a macaroon it takes gets a short streamed
-// completion. accept decides which macaroons it takes; by default, every one
-// it issued. presented lists the macaroon of every request that sent one.
+// Seller plays aperture. A request with no credential, or with one it does
+// not take, gets a fresh challenge: L402 with a new macaroon, or with scheme
+// "charge" a Payment charge challenge. A request with a credential it takes
+// gets a short streamed completion. A credential is the L402 macaroon, or the
+// whole Payment authorization. accept decides which credentials it takes; by
+// default, every macaroon it issued and every Payment credential. The hooks,
+// when they return true for a credential, answer with a 500 (overloaded), a
+// 400 (badRequest, also told the request's place in presented), a 200 stream
+// that sends only keep-alive comments until the client goes (keepAlive), a
+// 200 with no event at all (emptyStream), or a 200 stream whose first event
+// is an error (errorStream). before is awaited before a request with a
+// credential is answered, and midStream after the first chunk of a
+// completion. presented lists the credential of every request that sent
+// one, and open counts the keep-alive streams still open.
 interface Seller {
 	url: string;
 	challenges: () => number;
 	presented: string[];
-	accept: (macaroon: string) => boolean;
+	accept: (credential: string) => boolean;
+	overloaded?: (credential: string) => boolean;
+	badRequest?: (credential: string, nth: number) => boolean;
+	errorStream?: (credential: string) => boolean;
+	before?: (credential: string) => Promise<void> | undefined;
+	midStream?: (credential: string) => Promise<void> | undefined;
+	keepAlive?: (credential: string) => boolean;
+	emptyStream?: (credential: string) => boolean;
+	open: () => number;
 }
 
-async function seller(t: TestContext): Promise<Seller> {
+const chunk = (delta: object, finish?: string) =>
+	`data: ${JSON.stringify({ id: "1", choices: [{ index: 0, delta, ...(finish ? { finish_reason: finish } : {}) }] })}\n\n`;
+
+async function seller(t: TestContext, scheme: "l402" | "charge" = "l402"): Promise<Seller> {
 	const issued = new Set<string>();
 	let challenges = 0;
+	let open = 0;
 	const state: Seller = {
 		url: "",
 		challenges: () => challenges,
+		open: () => open,
 		presented: [],
-		accept: (macaroon) => issued.has(macaroon),
+		accept: (credential) => issued.has(credential) || credential.startsWith("Payment "),
 	};
 	const server = createServer((req, res) => {
 		req.resume();
-		req.on("end", () => {
+		req.on("end", async () => {
 			const auth = req.headers.authorization ?? "";
-			const macaroon = auth.startsWith("L402 ") ? auth.slice(5).split(":")[0] : undefined;
-			if (macaroon !== undefined) {
-				state.presented.push(macaroon);
+			const credential = auth.startsWith("L402 ")
+				? auth.slice(5).split(":")[0]
+				: auth.startsWith("Payment ")
+					? auth
+					: undefined;
+			const nth = state.presented.length;
+			if (credential !== undefined) {
+				state.presented.push(credential);
+				await state.before?.(credential);
 			}
-			if (macaroon !== undefined && state.accept(macaroon)) {
+			if (credential !== undefined && state.overloaded?.(credential)) {
+				res.writeHead(500, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "upstream overloaded" } }));
+				return;
+			}
+			if (credential !== undefined && state.badRequest?.(credential, nth)) {
+				res.writeHead(400, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: { message: "bad request" } }));
+				return;
+			}
+			if (credential !== undefined && state.keepAlive?.(credential)) {
 				res.writeHead(200, { "content-type": "text/event-stream" });
-				res.write(`data: ${JSON.stringify({ id: "1", choices: [{ index: 0, delta: { content: "hi" } }] })}\n\n`);
-				res.write(
-					`data: ${JSON.stringify({ id: "1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`,
-				);
+				open++;
+				const tick = setInterval(() => res.write(": keep-alive\n\n"), 20);
+				res.on("close", () => {
+					clearInterval(tick);
+					open--;
+				});
+				return;
+			}
+			if (credential !== undefined && state.emptyStream?.(credential)) {
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				res.end();
+				return;
+			}
+			if (credential !== undefined && state.errorStream?.(credential)) {
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				res.end(`data: ${JSON.stringify({ error: { message: "upstream overloaded" } })}\n\n`);
+				return;
+			}
+			if (credential !== undefined && state.accept(credential)) {
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				res.write(chunk({ content: "hi" }));
+				await state.midStream?.(credential);
+				res.write(chunk({}, "stop"));
 				res.end("data: [DONE]\n\n");
 				return;
 			}
 			challenges++;
+			const invoice = `lnbcrt5u1fresh${"q".repeat(challenges)}`;
+			if (scheme === "charge") {
+				res.writeHead(402, {
+					"WWW-Authenticate": formatChallengeHeader({
+						id: `challenge-${challenges}`,
+						realm: "seller",
+						method: "lightning",
+						intent: "charge",
+						request: encodeRequestObject({ amount: "500", currency: "sat", methodDetails: { invoice } }),
+					}),
+				});
+				res.end("pay");
+				return;
+			}
 			const minted = Buffer.from(`bundle-${challenges}`).toString("base64");
 			issued.add(minted);
 			res.writeHead(402, { "Content-Type": "application/json" });
 			res.end(
 				JSON.stringify({
 					macaroon: minted,
-					invoice: `lnbcrt5u1fresh${"q".repeat(challenges)}`,
+					invoice,
 					amount_sat: 500,
 					challenge_id: `challenge-${challenges}`,
 				}),
@@ -82,6 +159,20 @@ async function seller(t: TestContext): Promise<Seller> {
 	const { port } = server.address() as AddressInfo;
 	state.url = `http://127.0.0.1:${port}/v1`;
 	return state;
+}
+
+// singleUse makes each credential the seller takes serve one request, as a
+// charge credential or a used-up bundle does.
+function singleUse(shop: Seller): void {
+	const used = new Set<string>();
+	const accept = shop.accept;
+	shop.accept = (credential) => {
+		if (used.has(credential) || !accept(credential)) {
+			return false;
+		}
+		used.add(credential);
+		return true;
+	};
 }
 
 // Bridge is a fake WASM wallet bridge behind a real WalletService. Each
@@ -162,7 +253,7 @@ function bridge(): Bridge {
 // policy, pending records and the durable token and credential stores, over
 // a new data dir.
 // beforePut, when given, runs before each token is written to the store.
-async function session(wallet: WalletService, beforePut?: () => Promise<void>) {
+async function session(wallet: WalletService, beforePut?: () => Promise<void>, now?: () => number) {
 	const dir = await mkdtemp(join(tmpdir(), "pi402-repeat-"));
 	const ledger = new FileReceiptLog(join(dir, "receipts.ndjson"));
 	const pending = new PendingPayments(ledger, { wallet });
@@ -175,6 +266,7 @@ async function session(wallet: WalletService, beforePut?: () => Promise<void>) {
 			await put(key, token);
 		};
 	}
+	const purchases = new ScopePurchases({ now });
 	const credentialStore = new FileCredentialStore(join(dir, "credentials.json"));
 	const streamSimple = makeStreamSimple({
 		payer: new WalletInvoicePayer(wallet, policy, undefined, pending),
@@ -182,10 +274,11 @@ async function session(wallet: WalletService, beforePut?: () => Promise<void>) {
 		pending,
 		tokenStore,
 		credentialStore,
+		purchases,
 		receiptLog: ledger,
 		wireModelId: (id) => id,
 	});
-	return { ledger, streamSimple, credentialStore };
+	return { ledger, streamSimple, purchases, tokenStore, credentialStore };
 }
 
 function paidModel(baseUrl: string) {
@@ -377,16 +470,7 @@ test("a call aborted while it waits on another call's purchase ends at once and 
 
 test("a waiting call whose request is refused with the new token buys its own", async (t) => {
 	const shop = await seller(t);
-	// Each token serves one request, as a single-use credential does.
-	const used = new Set<string>();
-	const accept = shop.accept;
-	shop.accept = (macaroon) => {
-		if (used.has(macaroon) || !accept(macaroon)) {
-			return false;
-		}
-		used.add(macaroon);
-		return true;
-	};
+	singleUse(shop);
 	const wallet = bridge();
 	wallet.hold = true;
 	t.after(() => wallet.settle());
@@ -566,6 +650,487 @@ test("with the session intent on, session deposits in sequence complete", async 
 	}
 	assert.equal(sends, 2);
 	assert.equal(requests, 4);
+});
+
+// assertRefused checks a prompt ended on the refusal: Pi did not restart the
+// turn, the error is one Pi does not retry, and it names no amount.
+function assertRefused({ final, retries }: { final: AssistantMessage; retries: number }): void {
+	assert.equal(final.stopReason, "error");
+	assert.match(final.errorMessage ?? "", /before it accepted the credential/);
+	assert.equal(isRetryableAssistantError(final), false, `retryable: ${final.errorMessage}`);
+	assert.equal(retries, 0, "Pi must not restart the turn on the refusal");
+	assert.doesNotMatch(final.errorMessage ?? "", /\bsat\b|50[03]/);
+}
+
+test("a seller that answers the paid retry with a 500 and then refuses the token is paid once", async (t) => {
+	const shop = await seller(t);
+	shop.overloaded = firstTime();
+	shop.accept = () => false;
+	const wallet = bridge();
+	const { ledger, streamSimple } = await session(wallet.wallet);
+
+	// Pi restarts the turn on the 500; the restart presents the token
+	// just bought, the seller asks to be paid again, and the turn ends.
+	const { final, retries } = await ask(streamSimple, shop.url);
+	assert.equal(retries, 1, "the 500 is Pi's to retry once");
+	assertRefused({ final, retries: 0 });
+	assert.equal(wallet.sends(), 1);
+	assert.equal((await ledger.readAll()).length, 1);
+
+	// Later prompts are refused too, without paying.
+	assertRefused(await ask(streamSimple, shop.url));
+	assert.equal(wallet.sends(), 1);
+});
+
+test("a seller that refuses every token is paid once per hold", async (t) => {
+	const shop = await seller(t);
+	shop.accept = () => false;
+	const wallet = bridge();
+	let clock = Date.parse("2026-12-01T12:00:00Z");
+	const { streamSimple } = await session(wallet.wallet, undefined, () => clock);
+
+	// The first prompt pays and the paid retry gets a 402.
+	const first = await ask(streamSimple, shop.url);
+	assert.equal(first.final.stopReason, "error");
+	assert.equal(wallet.sends(), 1);
+
+	for (let i = 0; i < 4; i++) {
+		assertRefused(await ask(streamSimple, shop.url));
+	}
+	assert.equal(wallet.sends(), 1);
+
+	// Once the hold has passed, one more payment is made, and the hold
+	// starts again from it.
+	clock += REFUSED_TOKEN_HOLD_MS;
+	await ask(streamSimple, shop.url);
+	assert.equal(wallet.sends(), 2);
+	assertRefused(await ask(streamSimple, shop.url));
+	assert.equal(wallet.sends(), 2);
+});
+
+// Each bundle is served only by the paid retry that bought it, and then runs
+// out. Each must be bought again: the paid retry's success counts for the
+// token it bought, not for the older one the call read before paying.
+for (const scheme of ["l402", "charge"] as const) {
+	test(`${scheme}: a token the seller accepted is bought again when it runs out, bundle after bundle`, async (t) => {
+		const shop = await seller(t, scheme);
+		const wallet = bridge();
+		const { streamSimple } = await session(wallet.wallet);
+		const spent = new Set<string>();
+		const accept = shop.accept;
+		shop.accept = (credential) => !spent.has(credential) && accept(credential);
+
+		for (let i = 1; i <= 3; i++) {
+			const { final } = await ask(streamSimple, shop.url);
+			assert.equal(final.stopReason, "stop", `prompt ${i}: ${final.errorMessage}`);
+			assert.equal(wallet.sends(), i);
+			// The bundle just bought runs out.
+			for (const credential of shop.presented) {
+				spent.add(credential);
+			}
+		}
+	});
+}
+
+for (const scheme of ["l402", "charge"] as const) {
+	test(`${scheme}: a token first served after a 500 is bought again when it runs out`, async (t) => {
+		const shop = await seller(t, scheme);
+		shop.overloaded = firstTime();
+		const wallet = bridge();
+		const { streamSimple } = await session(wallet.wallet);
+
+		// The paid retry gets a 500, and Pi's restart is served with the
+		// token.
+		const first = await ask(streamSimple, shop.url);
+		assert.equal(first.final.stopReason, "stop", first.final.errorMessage);
+		assert.equal(first.retries, 1);
+
+		const spent = shop.presented[0];
+		const accept = shop.accept;
+		shop.accept = (credential) => credential !== spent && accept(credential);
+
+		const second = await ask(streamSimple, shop.url);
+		assert.equal(second.final.stopReason, "stop", second.final.errorMessage);
+		assert.equal(wallet.sends(), 2);
+	});
+}
+
+test("a request served with an older token while a new one is stored does not mark the new one accepted", async (t) => {
+	const shop = await seller(t);
+	const wallet = bridge();
+
+	// The second call starts once the first has paid for a new token and
+	// before it is stored, so it is sent, and served, with the old one.
+	let second: Promise<{ final: AssistantMessage }> | undefined;
+	let gate = false;
+	const { streamSimple } = await session(wallet.wallet, async () => {
+		if (!gate || second) {
+			return;
+		}
+		second = ask(streamSimple, shop.url);
+		await second;
+	});
+
+	const first = await ask(streamSimple, shop.url);
+	assert.equal(first.final.stopReason, "stop", first.final.errorMessage);
+	const old = shop.presented[0] as string;
+
+	// The seller asks for a new payment on the old token once, serves it
+	// again after that, and takes no new token.
+	let refusedOld = false;
+	shop.accept = (macaroon) => {
+		if (macaroon !== old) {
+			return false;
+		}
+		if (!refusedOld) {
+			refusedOld = true;
+			return false;
+		}
+		return true;
+	};
+	gate = true;
+
+	await ask(streamSimple, shop.url);
+	assert.ok(second);
+	const late = await second;
+	assert.equal(late.final.stopReason, "stop", late.final.errorMessage);
+	assert.equal(wallet.sends(), 2);
+
+	// The new token was never served, so it is not paid for again.
+	const after = await ask(streamSimple, shop.url);
+	assert.equal(after.final.stopReason, "error");
+	assert.match(after.final.errorMessage ?? "", /before it accepted the credential/);
+	assert.equal(wallet.sends(), 2);
+});
+
+// firstTime returns a hook that is true the first time it sees a credential.
+function firstTime(): (credential: string) => boolean {
+	const seen = new Set<string>();
+	return (credential) => {
+		const first = !seen.has(credential);
+		seen.add(credential);
+		return first;
+	};
+}
+
+for (const scheme of ["l402", "charge"] as const) {
+	test(`${scheme}: a paid retry whose stream fails at once is paid once, and Pi's restart is refused`, async (t) => {
+		const shop = await seller(t, scheme);
+		shop.errorStream = firstTime();
+		shop.accept = () => false;
+		const wallet = bridge();
+		const { ledger, streamSimple } = await session(wallet.wallet);
+
+		// The stream error is Pi's to retry once; the restart sends the
+		// credential just bought, and the seller asks to be paid again.
+		const { final, retries } = await ask(streamSimple, shop.url);
+		assert.equal(retries, 1);
+		assertRefused({ final, retries: 0 });
+		assert.equal(wallet.sends(), 1);
+		assert.equal((await ledger.readAll()).length, 1);
+	});
+}
+
+test("a call sent with the new token while the buyer's retry is out marks it accepted", async (t) => {
+	const shop = await seller(t);
+	const wallet = bridge();
+	const { streamSimple } = await session(wallet.wallet);
+
+	// The paid retry is held at the seller until a second call, sent with
+	// the token just stored, has been served in full. The paid retry then
+	// fails, so only the second call can mark the token accepted.
+	shop.badRequest = (_credential, nth) => nth === 0;
+	let second: Promise<{ final: AssistantMessage }> | undefined;
+	shop.before = () => {
+		if (second || shop.presented.length !== 1) {
+			return undefined;
+		}
+		second = ask(streamSimple, shop.url);
+		return second.then(() => {});
+	};
+	const first = await ask(streamSimple, shop.url);
+	assert.equal(first.final.stopReason, "error");
+	assert.equal(first.retries, 0);
+	assert.ok(second);
+	const late = await second;
+	assert.equal(late.final.stopReason, "stop", late.final.errorMessage);
+	assert.equal(shop.presented[0], shop.presented[1]);
+	assert.equal(wallet.sends(), 1);
+
+	// The token's bundle runs out: it is bought again, not held.
+	const spent = shop.presented[0];
+	const accept = shop.accept;
+	shop.accept = (macaroon) => macaroon !== spent && accept(macaroon);
+	const third = await ask(streamSimple, shop.url);
+	assert.equal(third.final.stopReason, "stop", third.final.errorMessage);
+	assert.equal(wallet.sends(), 2);
+});
+
+test("a token still streaming its first response does not hold off another call's payment", async (t) => {
+	const shop = await seller(t);
+	singleUse(shop);
+	const wallet = bridge();
+	const { streamSimple } = await session(wallet.wallet);
+
+	// The paid retry's stream stays open while a second call is sent with
+	// the same token, which the seller has used up.
+	let second: Promise<{ final: AssistantMessage }> | undefined;
+	shop.midStream = () => {
+		if (second) {
+			return undefined;
+		}
+		second = ask(streamSimple, shop.url);
+		return second.then(() => {});
+	};
+	const first = await ask(streamSimple, shop.url);
+	assert.ok(second);
+	const late = await second;
+	assert.equal(first.final.stopReason, "stop", first.final.errorMessage);
+	assert.equal(late.final.stopReason, "stop", late.final.errorMessage);
+	assert.equal(wallet.sends(), 2);
+});
+
+test("concurrent calls to a seller that refuses every token pay once, and the waiter is refused", async (t) => {
+	const shop = await seller(t);
+	shop.accept = () => false;
+	const wallet = bridge();
+	wallet.hold = true;
+	t.after(() => wallet.settle());
+	const { streamSimple } = await session(wallet.wallet);
+
+	const calls = [ask(streamSimple, shop.url), ask(streamSimple, shop.url)];
+	await untilSends(wallet, 1);
+	while (shop.challenges() < 2) {
+		await new Promise((resolve) => setImmediate(resolve));
+	}
+	wallet.settle();
+
+	const finals = (await Promise.all(calls)).map(({ final }) => final);
+	assert.equal(wallet.sends(), 1);
+	const refused = finals.filter((final) => /before it accepted the credential/.test(final.errorMessage ?? ""));
+	assert.equal(refused.length, 1, finals.map((final) => final.errorMessage).join(" | "));
+});
+
+test("the refusal names the minutes left in the hold, rounded up", async (t) => {
+	const shop = await seller(t);
+	shop.accept = () => false;
+	const wallet = bridge();
+	let clock = Date.parse("2026-12-01T12:00:00Z");
+	const { streamSimple } = await session(wallet.wallet, undefined, () => clock);
+	await ask(streamSimple, shop.url);
+
+	clock += REFUSED_TOKEN_HOLD_MS - 61_000;
+	assert.match((await ask(streamSimple, shop.url)).final.errorMessage ?? "", /for 2 more minutes\./);
+	clock += 60_000;
+	assert.match((await ask(streamSimple, shop.url)).final.errorMessage ?? "", /for 1 more minute\./);
+	assert.equal(wallet.sends(), 1);
+});
+
+test("aborted prompts whose streams brought no chunk are paid once", async (t) => {
+	const shop = await seller(t);
+	shop.keepAlive = firstTime();
+	shop.accept = () => false;
+	const wallet = bridge();
+	const { streamSimple, purchases } = await session(wallet.wallet);
+	const context = { messages: [{ role: "user" as const, content: "hi", timestamp: 0 }] };
+
+	// The paid retry gets a 200 that sends only keep-alives, and the user
+	// aborts it.
+	const abort = new AbortController();
+	const first = streamSimple(paidModel(shop.url), context, { signal: abort.signal }).result();
+	while (shop.open() < 1) {
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	await new Promise((resolve) => setTimeout(resolve, 60));
+	abort.abort();
+	await first;
+	assert.equal(purchases.accepted({ origin: new URL(shop.url).origin, model: MODEL }), false);
+
+	// The next prompts send that token, and the seller asks to be paid
+	// again.
+	for (let i = 0; i < 2; i++) {
+		const next = await streamSimple(paidModel(shop.url), context, { signal: new AbortController().signal }).result();
+		assert.match(next.errorMessage ?? "", /before it accepted the credential/);
+	}
+	assert.equal(wallet.sends(), 1);
+});
+
+test("a 200 that closes with no event does not count as served", async (t) => {
+	const shop = await seller(t);
+	shop.emptyStream = firstTime();
+	shop.accept = () => false;
+	const wallet = bridge();
+	const { streamSimple, purchases } = await session(wallet.wallet);
+
+	await ask(streamSimple, shop.url);
+	assert.equal(purchases.accepted({ origin: new URL(shop.url).origin, model: MODEL }), false);
+	assertRefused(await ask(streamSimple, shop.url));
+	assert.equal(wallet.sends(), 1);
+});
+
+test("a stream served to its end marks the token accepted", async (t) => {
+	const shop = await seller(t);
+	const wallet = bridge();
+	const { streamSimple, purchases } = await session(wallet.wallet);
+	const scope = { origin: new URL(shop.url).origin, model: MODEL };
+
+	const { final } = await ask(streamSimple, shop.url);
+	assert.equal(final.stopReason, "stop", final.errorMessage);
+	assert.equal(purchases.accepted(scope), true);
+});
+
+for (const scheme of ["l402", "charge"] as const) {
+	test(`${scheme}: a prompt stopped after its first chunk counts as served, and the next one pays`, async (t) => {
+		// An honest seller whose credential serves one request, with a slow
+		// stream: the rest of the response follows the first chunk later.
+		const shop = await seller(t, scheme);
+		singleUse(shop);
+		let streaming = false;
+		shop.midStream = () => {
+			if (streaming) {
+				return undefined;
+			}
+			streaming = true;
+			return new Promise<void>((resolve) => setTimeout(resolve, 300));
+		};
+		const wallet = bridge();
+		const { streamSimple, purchases } = await session(wallet.wallet);
+		const context = { messages: [{ role: "user" as const, content: "hi", timestamp: 0 }] };
+
+		const abort = new AbortController();
+		const first = streamSimple(paidModel(shop.url), context, { signal: abort.signal }).result();
+		while (!streaming) {
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		abort.abort();
+		await first;
+		assert.equal(purchases.accepted({ origin: new URL(shop.url).origin, model: MODEL }), true);
+
+		const next = await ask(streamSimple, shop.url);
+		assert.equal(next.final.stopReason, "stop", next.final.errorMessage);
+		assert.equal(wallet.sends(), 2);
+	});
+}
+
+test("a token read while a newer one is stored is credited to the purchase it came from", async (t) => {
+	const shop = await seller(t);
+	const wallet = bridge();
+	wallet.hold = true;
+	t.after(() => wallet.settle());
+	const { streamSimple, tokenStore } = await session(wallet.wallet);
+
+	// The first call buys a token, and the seller answers its paid retry
+	// with a 400, so only another call can show the token is served.
+	shop.badRequest = (_credential, nth) => nth === 0;
+	const first = ask(streamSimple, shop.url);
+	await untilSends(wallet, 1);
+
+	// The second call's cache read starts before the token is stored and
+	// returns once it is.
+	let readStarted = false;
+	let finishRead = (): void => {};
+	const gate = new Promise<void>((resolve) => {
+		finishRead = resolve;
+	});
+	const get = tokenStore.get.bind(tokenStore);
+	tokenStore.get = async (key) => {
+		tokenStore.get = get;
+		readStarted = true;
+		await gate;
+		return get(key);
+	};
+	const second = ask(streamSimple, shop.url);
+	while (!readStarted) {
+		await new Promise((resolve) => setImmediate(resolve));
+	}
+	wallet.settle();
+	assert.equal((await first).final.stopReason, "error");
+	finishRead();
+	const late = await second;
+	assert.equal(late.final.stopReason, "stop", late.final.errorMessage);
+	assert.equal(wallet.sends(), 1);
+
+	// The token runs out: it was served, so it is bought again.
+	const spent = shop.presented[0];
+	const accept = shop.accept;
+	shop.accept = (macaroon) => macaroon !== spent && accept(macaroon);
+	const third = await ask(streamSimple, shop.url);
+	assert.equal(third.final.stopReason, "stop", third.final.errorMessage);
+	assert.equal(wallet.sends(), 2);
+});
+
+test("a response ended twice is counted once", async () => {
+	const purchases = new ScopePurchases();
+	const scope = { origin: "http://seller.test", model: MODEL };
+	const bought = purchases.bought(scope);
+	const served = purchases.serving(scope, bought);
+	assert.ok(served);
+	served.end(false);
+	served.end(false);
+	assert.equal(purchases.accepted(scope), false);
+	await assert.rejects(purchases.claim(scope, 0), PurchasedMeanwhile);
+	await assert.rejects(purchases.claim(scope, bought), SellerRefusedTokenError);
+});
+
+test("an older token read after a newer one is stored is not credited to the newer one", async (t) => {
+	const shop = await seller(t);
+	const wallet = bridge();
+	const { streamSimple, tokenStore } = await session(wallet.wallet);
+
+	// The first prompt buys a token that is served.
+	const first = await ask(streamSimple, shop.url);
+	assert.equal(first.final.stopReason, "stop", first.final.errorMessage);
+	const old = shop.presented[0] as string;
+
+	// The seller asks for a new payment on the old token once and serves
+	// it again after that; it takes no new token.
+	let refusedOld = false;
+	shop.accept = (macaroon) => {
+		if (macaroon !== old) {
+			return false;
+		}
+		if (!refusedOld) {
+			refusedOld = true;
+			return false;
+		}
+		return true;
+	};
+
+	// The second prompt pays for a new token, held in the wallet.
+	wallet.hold = true;
+	const second = ask(streamSimple, shop.url);
+	await untilSends(wallet, 1 + 1);
+
+	// The third prompt reads the old token, and the read returns only once
+	// the new token is stored, as a file read that started before the
+	// write does.
+	let readDone = false;
+	let finishRead = (): void => {};
+	const gate = new Promise<void>((resolve) => {
+		finishRead = resolve;
+	});
+	const get = tokenStore.get.bind(tokenStore);
+	tokenStore.get = async (key) => {
+		tokenStore.get = get;
+		const token = await get(key);
+		readDone = true;
+		await gate;
+		return token;
+	};
+	const third = ask(streamSimple, shop.url);
+	while (!readDone) {
+		await new Promise((resolve) => setImmediate(resolve));
+	}
+	wallet.settle();
+	assert.equal((await second).final.stopReason, "error");
+	finishRead();
+	const late = await third;
+	assert.equal(late.final.stopReason, "stop", late.final.errorMessage);
+
+	// The new token was never served, so it is not paid for again.
+	assertRefused(await ask(streamSimple, shop.url));
+	assert.equal(wallet.sends(), 2);
 });
 
 test("a 402 on an old charge credential leaves the newer one another call stored", async (t) => {
@@ -871,4 +1436,47 @@ test("a refused credential that is still stored is dropped", async (t) => {
 	const third = await ask(streamSimple, shop.url);
 	assert.equal(third.final.stopReason, "stop", third.final.errorMessage);
 	assert.equal(shop.presented.filter((credential) => credential === old).length, 2);
+});
+
+test("a token read before its write is over is credited to its purchase", async (t) => {
+	const shop = await seller(t);
+	const wallet = bridge();
+	const { streamSimple, tokenStore } = await session(wallet.wallet);
+	const context = { messages: [{ role: "user" as const, content: "hi", timestamp: 0 }] };
+
+	// The store lets the new token be read before its write is over, and
+	// the write ends only after another call has read it and been served.
+	let published = (): void => {};
+	const visible = new Promise<void>((resolve) => {
+		published = resolve;
+	});
+	let open = (): void => {};
+	const gate = new Promise<void>((resolve) => {
+		open = resolve;
+	});
+	t.after(open);
+	const put = tokenStore.put.bind(tokenStore);
+	tokenStore.put = async (key, token) => {
+		await put(key, token);
+		published();
+		await gate;
+	};
+	// The buyer's paid retry, the second request sent with the token, fails.
+	shop.overloaded = () => shop.presented.length === 2;
+
+	const buyer = streamSimple(paidModel(shop.url), context).result();
+	await visible;
+	const reader = await streamSimple(paidModel(shop.url), context).result();
+	assert.equal(reader.stopReason, "stop", reader.errorMessage);
+	open();
+	assert.equal((await buyer).stopReason, "error");
+	assert.equal(wallet.sends(), 1);
+
+	// The token was served, so when it runs out the next prompt pays.
+	const spent = shop.presented[0];
+	const accept = shop.accept;
+	shop.accept = (credential) => credential !== spent && accept(credential);
+	const next = await ask(streamSimple, shop.url);
+	assert.equal(next.final.stopReason, "stop", next.final.errorMessage);
+	assert.equal(wallet.sends(), 2);
 });
