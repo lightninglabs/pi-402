@@ -7,7 +7,7 @@
 // state.
 
 import { randomUUID } from "node:crypto";
-import { appendFile, chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
@@ -288,6 +288,73 @@ export class FileCredentialStore implements CredentialStore {
 // buyer loop, stamped with the model the payment bought inference for.
 export interface ReceiptRecord extends ClientReceipt {
 	model?: string;
+	// reconciled marks a receipt written from the wallet's send history for a
+	// payment whose preimage wait gave up. Two sessions can both write one
+	// for the same payment, so it counts only when no other receipt for its
+	// payment hash comes first, and never next to the buyer loop's own.
+	reconciled?: true;
+	// attempt names the pending line a reconciled receipt settles. The buyer
+	// loop's own receipt has none and settles the newest open attempt for
+	// its payment hash, which is the send it just made.
+	attempt?: string;
+}
+
+// PendingPaymentRecord is a ledger line written just before a payment is
+// dispatched. Until a receipt or an outcome line for its attempt follows it,
+// the payment has no known outcome: it may still settle. A receipt line has
+// no status field, which is how the two are told apart.
+export interface PendingPaymentRecord {
+	status: "pending";
+	paymentHash: string;
+	// attempt is a random id for this send. The same invoice can be sent
+	// again, so an outcome line names the attempt it ends, and a new pending
+	// line is always a new attempt.
+	attempt: string;
+	// amountSat is the amount the seller stated; paidSat is the wallet's
+	// quoted total outflow, fees included, and is what the daily cap counts.
+	amountSat: number;
+	paidSat: number;
+	invoice: string;
+	timestamp: string;
+	// origin and model name the seller and the wire model the payment was
+	// for. A payment without them holds off payments for every model.
+	origin?: string;
+	model?: string;
+	// pid is the process that dispatched the payment, so another session can
+	// tell a payment that is still being waited on from one left behind.
+	pid: number;
+	// wallet names the wallet that sent it (network and wallet directory, or
+	// the gateway address), so a session on another wallet sharing the
+	// ledger does not take its own empty history for this payment's outcome.
+	wallet?: string;
+}
+
+// PaymentOutcomeRecord is a later line about a pending payment. "failed"
+// means the wallet reported the send failed, or does not know it, so nothing
+// reached the seller, and ends the payment without a receipt. "forgotten"
+// means the user cleared it by hand: it no longer holds off payments, and its
+// amount still counts toward its day. "abandoned" means the process that sent
+// it stopped waiting for it, so other sessions need not wait either.
+export interface PaymentOutcomeRecord {
+	status: "failed" | "forgotten" | "abandoned";
+	paymentHash: string;
+	attempt: string;
+	timestamp: string;
+	reason?: string;
+}
+
+// OpenPayment is a pending payment with no receipt and no failure.
+export interface OpenPayment {
+	record: PendingPaymentRecord;
+	forgotten: boolean;
+	abandoned: boolean;
+}
+
+// LedgerView is the ledger read as payments: the settled receipts, oldest
+// first, and the payments whose outcome is not known.
+export interface LedgerView {
+	receipts: ReceiptRecord[];
+	open: OpenPayment[];
 }
 
 // receiptPaidSat extracts the paid amount of a receipt: the payer-reported
@@ -298,7 +365,7 @@ export interface ReceiptRecord extends ClientReceipt {
 // non-numeric string in a shared file would NaN-poison the day total (NaN
 // loses every cap comparison, silently disabling the daily ceiling), and a
 // negative value would subtract from it, eroding the cap the same way.
-export function receiptPaidSat(receipt: ReceiptRecord): number {
+export function receiptPaidSat(receipt: { paidSat?: unknown; amountSat?: unknown }): number {
 	const paid = satValue(receipt.paidSat);
 	if (paid !== undefined && paid >= 0) {
 		return paid;
@@ -321,8 +388,10 @@ function satValue(value: unknown): number | undefined {
 }
 
 // FileReceiptLog is an append-only newline-delimited JSON ledger of settled
-// payments. Appends are single writes of one line, so concurrent sessions
-// interleave whole records rather than corrupting each other.
+// payments, and of payments that were dispatched before their outcome was
+// known (PendingPaymentRecord, PaymentOutcomeRecord). Appends are single
+// writes of one line, so concurrent sessions interleave whole records rather
+// than corrupting each other.
 export class FileReceiptLog {
 	private readonly path: string;
 
@@ -331,20 +400,154 @@ export class FileReceiptLog {
 	}
 
 	async store(receipt: ReceiptRecord): Promise<void> {
+		await this.append(receipt);
+	}
+
+	// storePending records a payment that is about to be dispatched. It must
+	// succeed before the send goes out.
+	async storePending(record: PendingPaymentRecord): Promise<void> {
+		await this.append(record);
+	}
+
+	// storeOutcome ends a pending payment without a receipt.
+	async storeOutcome(record: PaymentOutcomeRecord): Promise<void> {
+		await this.append(record);
+	}
+
+	private async append(line: ReceiptRecord | PendingPaymentRecord | PaymentOutcomeRecord): Promise<void> {
 		await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
-		await appendFile(this.path, `${JSON.stringify(receipt)}\n`, { mode: 0o600 });
+		// A crash mid-append leaves a last line with no newline. Appending
+		// straight after it would join the two into one unreadable line and
+		// lose this one too, so end the torn line first.
+		const lead = (await this.endsTorn()) ? "\n" : "";
+		await appendFile(this.path, `${lead}${JSON.stringify(line)}\n`, { mode: 0o600 });
 
 		// appendFile's mode only applies when it creates the file; receipts
 		// hold preimages and invoices, so tighten a pre-existing file too.
 		await chmod(this.path, 0o600);
 	}
 
-	// readAll returns every well-formed record in the ledger, oldest first. A
+	// endsTorn reports whether the ledger's last byte is something other than
+	// a newline. A missing or empty file is not torn.
+	private async endsTorn(): Promise<boolean> {
+		let file: Awaited<ReturnType<typeof open>>;
+		try {
+			file = await open(this.path, "r");
+		} catch (err) {
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				return false;
+			}
+			throw err;
+		}
+		try {
+			const { size } = await file.stat();
+			if (size === 0) {
+				return false;
+			}
+			const last = Buffer.alloc(1);
+			await file.read(last, 0, 1, size - 1);
+			return last[0] !== 0x0a;
+		} finally {
+			await file.close();
+		}
+	}
+
+	// readAll returns every settled receipt in the ledger, oldest first.
+	async readAll(): Promise<ReceiptRecord[]> {
+		return (await this.readLedger()).receipts;
+	}
+
+	// firstLineFor returns the oldest line of any kind (pending, outcome or
+	// receipt) with this payment hash, or undefined when there is none. The
+	// payer uses it to send each invoice at most once.
+	async firstLineFor(paymentHash: string): Promise<{ status?: unknown; attempt?: unknown } | undefined> {
+		const wanted = paymentHash.toLowerCase();
+		return (await this.readLines()).find((line) => line.paymentHash.toLowerCase() === wanted);
+	}
+
+	// readLedger reads the ledger as payments. Each pending line is an
+	// attempt, open until a receipt or failure for it follows; a "forgotten"
+	// or "abandoned" line for it leaves it open but marked. An outcome line
+	// names its attempt and touches no other, so a resend of the same invoice
+	// is a payment of its own. A repeat of a pending line already seen is
+	// skipped. A line with no attempt (the buyer loop's receipt) applies to
+	// the newest attempt for its payment hash open at that point. A
+	// reconciled receipt is dropped when another receipt for its payment hash
+	// is kept, so a payment is counted once.
+	async readLedger(): Promise<LedgerView> {
+		const lines = await this.readLines();
+		const buyerReceipts = new Set<string>();
+		for (const line of lines) {
+			const status = (line as { status?: unknown }).status;
+			if (status === undefined && (line as ReceiptRecord).reconciled !== true) {
+				buyerReceipts.add(line.paymentHash);
+			}
+		}
+
+		const receipts: ReceiptRecord[] = [];
+		const reconciled = new Set<string>();
+		// open holds the attempts open at this point, oldest first; seen holds
+		// every attempt read so far, ended or not.
+		const open = new Map<string, OpenPayment>();
+		const seen = new Set<string>();
+		const attemptOf = (line: { paymentHash: string; attempt?: unknown }): string | undefined => {
+			if (typeof line.attempt === "string") {
+				return line.attempt;
+			}
+			let newest: string | undefined;
+			for (const [attempt, payment] of open) {
+				if (payment.record.paymentHash === line.paymentHash) {
+					newest = attempt;
+				}
+			}
+			return newest;
+		};
+
+		for (const [index, line] of lines.entries()) {
+			const status = (line as { status?: unknown }).status;
+			if (status === "pending") {
+				// A pending line without an id has none to repeat, so its
+				// place in the ledger serves as one.
+				const id = (line as { attempt?: unknown }).attempt;
+				const attempt = typeof id === "string" ? id : `line ${index}`;
+				if (!seen.has(attempt)) {
+					seen.add(attempt);
+					open.set(attempt, { record: line as PendingPaymentRecord, forgotten: false, abandoned: false });
+				}
+				continue;
+			}
+			const attempt = attemptOf(line);
+			const current = attempt === undefined ? undefined : open.get(attempt);
+			if (status === undefined) {
+				if (attempt !== undefined) {
+					open.delete(attempt);
+				}
+				if ((line as ReceiptRecord).reconciled === true) {
+					if (buyerReceipts.has(line.paymentHash) || reconciled.has(line.paymentHash)) {
+						continue;
+					}
+					reconciled.add(line.paymentHash);
+				}
+				receipts.push(line as ReceiptRecord);
+			} else if (status === "failed" && attempt !== undefined) {
+				open.delete(attempt);
+			} else if (status === "forgotten" && current) {
+				current.forgotten = true;
+			} else if (status === "abandoned" && current) {
+				current.abandoned = true;
+			}
+			// A status this version does not know is skipped.
+		}
+
+		return { receipts, open: [...open.values()] };
+	}
+
+	// readLines returns every well-formed line in the ledger, oldest first. A
 	// trailing partial line (a crash mid-append) and any line that parses to
 	// something other than a receipt-shaped object are skipped rather than
 	// poisoning the whole read; a spend total must never be derailed by one
 	// bad line.
-	async readAll(): Promise<ReceiptRecord[]> {
+	private async readLines(): Promise<Array<ReceiptRecord | PendingPaymentRecord | PaymentOutcomeRecord>> {
 		let raw: string;
 		try {
 			raw = await readFile(this.path, "utf8");
@@ -355,7 +558,7 @@ export class FileReceiptLog {
 			throw err;
 		}
 
-		const records: ReceiptRecord[] = [];
+		const records: Array<ReceiptRecord | PendingPaymentRecord | PaymentOutcomeRecord> = [];
 		for (const line of raw.split("\n")) {
 			if (!line.trim()) {
 				continue;
@@ -385,13 +588,16 @@ export class FileReceiptLog {
 	}
 
 	// spentTodaySat sums the paid amounts of receipts recorded on the current
-	// UTC calendar day. The budget policy reads this on every assertion, so
-	// concurrent sessions see each other's settled spends.
+	// UTC calendar day, and of payments dispatched that day whose outcome is
+	// not known, since they may still settle. The budget policy reads this on
+	// every assertion, so concurrent sessions, and a restart, see each other's
+	// spends.
 	async spentTodaySat(now: Date = new Date()): Promise<number> {
 		const day = now.toISOString().slice(0, 10);
+		const { receipts, open } = await this.readLedger();
 
 		let total = 0;
-		for (const receipt of await this.readAll()) {
+		for (const receipt of [...receipts, ...open.map((payment) => payment.record)]) {
 			if (receipt.timestamp?.slice(0, 10) === day) {
 				total += receiptPaidSat(receipt);
 			}

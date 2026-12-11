@@ -396,10 +396,11 @@ non-positive, fractional or non-numeric value, because `Number("1,000")` is
 through, and the wallet sends part of the ceiling as a whole-sat
 `max_fee_sat`.
 
-- **Two counters.** The in-memory `spentToday` carries amounts that are
+- **Two counters.** The in-memory `spentToday` holds amounts that are
   asserted but not yet settled, and quotes for payments that later failed. The
-  ledger carries settled spends from other sessions. `Math.max` of the two is
-  conservative against either gap.
+  ledger holds settled spends from other sessions, and payments dispatched
+  without a known outcome, which a restart would otherwise forget. `Math.max`
+  of the two is conservative against either gap.
 - **No rollback.** The counter is incremented in `assertAllowed`, before the
   wallet pays. The buyer loop offers no post-payment hook, so a failed payment
   keeps consuming the daily budget until the next UTC day.
@@ -506,7 +507,7 @@ fresh.
 | --- | --- | --- | --- | --- |
 | `tokens.json` | `FileTokenStore` | One JSON object, `version: 1`, map of tokens | Read, merge, write to a unique tmp file with mode `0o600`, `rename` over the target | Missing: empty. Corrupt: renamed to `*.corrupt`, empty. Other error: `get` returns `null`, `put` throws. |
 | `credentials.json` | `FileCredentialStore` | One JSON object, `version: 1`, map of credentials | Same as tokens; `delete` shares the rewrite | Same as tokens; `delete` on an unreadable store logs and returns. |
-| `receipts.ndjson` | `FileReceiptLog` | One JSON receipt per line | `appendFile` of one line, then `chmod 0o600` | Missing: empty. A trailing partial line and lines without a string `paymentHash` and `timestamp` are skipped. |
+| `receipts.ndjson` | `FileReceiptLog` | One JSON line per receipt, per payment dispatched before its outcome is known (`status: "pending"`), and per later line about one (`"failed"` ends it without a receipt; `"forgotten"` and `"abandoned"` mark it). A receipt written from the wallet's history has `reconciled: true` and counts only when no other receipt for its hash is kept | `appendFile` of one line, after a newline if the last line is torn, then `chmod 0o600` | Missing: empty. A trailing partial line, lines without a string `paymentHash` and `timestamp`, and an unknown `status` are skipped. |
 
 The data directory is created with mode `0o700` on first write. All three files
 hold bearer material (a macaroon and preimage, an `Authorization` header, or
