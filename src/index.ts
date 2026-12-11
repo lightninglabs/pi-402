@@ -14,11 +14,12 @@ import { registerReceiptCommands, registerWalletCommands } from "./commands.ts";
 import { refreshWhileEmpty } from "./footer.ts";
 import { formatSat } from "./format.ts";
 import { MockInvoicePayer, WalletInvoicePayer } from "./payer.ts";
+import { PendingPayments } from "./pending.ts";
 import { buildBudgetPolicy } from "./policy.ts";
 import { makeStreamSimple, wireModelId } from "./provider.ts";
 import { dataDir, FileCredentialStore, FileReceiptLog, FileTokenStore } from "./store.ts";
 import { formatFooter, type Pending, SpotRate } from "./usd.ts";
-import { sharedWalletService } from "./wallet.ts";
+import { sharedWalletService, walletIdentity } from "./wallet.ts";
 
 // PROVIDER_ID is the model provider this extension registers. Users select it
 // with `/model pi402/<model>`.
@@ -293,21 +294,34 @@ export default function (pi: ExtensionAPI): void {
 	// reset the day's spend to zero.
 	const policy = buildBudgetPolicy(pi, receiptLog);
 
+	// Each payment is written to the ledger before it is sent. One whose
+	// outcome is unknown holds off new payments for its seller and model
+	// until the wallet reports what became of it, and keeps counting toward
+	// the daily cap meanwhile.
+	const pendingPayments = receiptLog
+		? new PendingPayments(receiptLog, { wallet, walletId: walletIdentity() })
+		: undefined;
+
 	// The mock payer exercises the buyer loop end to end against a mock proxy
 	// with no Lightning at all; the real payer settles through walletdk.
 	const payer = mockMode
 		? new MockInvoicePayer()
-		: new WalletInvoicePayer(wallet, policy, async ({ amountPaidSat }) => {
-				await showBalance(amountPaidSat);
+		: new WalletInvoicePayer(
+				wallet,
+				policy,
+				async ({ amountPaidSat }) => {
+					await showBalance(amountPaidSat);
 
-				// A payment bought a new bundle for the model in use. This
-				// runs detached: the rate fetch must never hold up the
-				// paid retry.
-				const model = currentModel;
-				if (tracker && model) {
-					void tracker.start(model).then(refreshBundle, () => {});
-				}
-			});
+					// A payment bought a new bundle for the model in use.
+					// This runs detached: the rate fetch must never hold up
+					// the paid retry.
+					const model = currentModel;
+					if (tracker && model) {
+						void tracker.start(model).then(refreshBundle, () => {});
+					}
+				},
+				pendingPayments,
+			);
 
 	// Bootstrap the wallet once per session. In mock mode there is no wallet
 	// to load, so the session starts without touching the WASM at all.
@@ -331,6 +345,11 @@ export default function (pi: ExtensionAPI): void {
 			if (!balance) {
 				void refreshWhileEmpty(readBalance, drawBalance);
 			}
+
+			// Say so when an earlier run left payments without an outcome,
+			// since they hold off payments for their models. Detached, like
+			// the refresh: the wallet lookups must not delay startup.
+			void warnAboutPendingPayments(pendingPayments, ctx.ui);
 		});
 
 		pi.on("model_select", async (event) => {
@@ -381,6 +400,7 @@ export default function (pi: ExtensionAPI): void {
 			payer,
 			wireModelId: wire,
 			policy,
+			pending: pendingPayments,
 			tokenStore,
 			credentialStore,
 			receiptLog,
@@ -419,6 +439,28 @@ export default function (pi: ExtensionAPI): void {
 
 	registerWalletCommands(pi, wallet);
 	if (receiptLog) {
-		registerReceiptCommands(pi, receiptLog);
+		registerReceiptCommands(pi, receiptLog, pendingPayments);
+	}
+}
+
+// warnAboutPendingPayments checks the payments sent without a known outcome
+// against the wallet, and says so if any are still open. Like the balance it
+// is a convenience: a failure is swallowed, and a payment is refused either
+// way while one is open.
+async function warnAboutPendingPayments(pending: PendingPayments | undefined, ui: ExtensionUIContext): Promise<void> {
+	if (!pending) {
+		return;
+	}
+	try {
+		const open = await pending.review();
+		if (open.length > 0) {
+			ui.notify(
+				`pi-402: ${open.length} earlier payment(s) were sent and have not settled or failed. pi-402 will not ` +
+					"pay again for the same model until the wallet reports what became of them. See /receipts.",
+				"warning",
+			);
+		}
+	} catch {
+		// The check before each payment runs the same review.
 	}
 }

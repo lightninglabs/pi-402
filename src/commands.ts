@@ -1,8 +1,9 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { formatSat } from "./format.ts";
-import { type FileReceiptLog, receiptPaidSat } from "./store.ts";
+import { type PendingPayments, sentFromOtherWallet } from "./pending.ts";
+import { type FileReceiptLog, type PendingPaymentRecord, receiptPaidSat } from "./store.ts";
 import { formatFooter } from "./usd.ts";
-import { SendDeclinedError, type WalletService, type WalletStatus } from "./wallet.ts";
+import { PaymentOutcomeUnknownError, SendDeclinedError, type WalletService, type WalletStatus } from "./wallet.ts";
 
 // registerWalletCommands wires the /wallet, /deposit, /fund, /send and /balance
 // slash commands. They surface the wallet's funding state to the user, out of band
@@ -72,6 +73,14 @@ export function registerWalletCommands(pi: ExtensionAPI, wallet: WalletService):
 			} catch (err) {
 				if (err instanceof SendDeclinedError) {
 					ctx.ui.notify("Send cancelled. Nothing was paid.", "info");
+					return;
+				}
+				if (err instanceof PaymentOutcomeUnknownError) {
+					ctx.ui.notify(
+						`The payment (hash ${err.paymentHash}) was sent but has not settled, so it may still go ` +
+							"through. Check /wallet before sending it again.",
+						"warning",
+					);
 					return;
 				}
 				ctx.ui.notify(`Send failed: ${err instanceof Error ? err.message : String(err)}`, "error");
@@ -150,13 +159,41 @@ export function parseSendInvoice(args: string): string | null {
 // registerReceiptCommands wires the /receipts slash command over the durable
 // payment ledger: today's spend, the all-time total, and the most recent
 // payments with their proof-of-payment hashes.
-export function registerReceiptCommands(pi: ExtensionAPI, receiptLog: FileReceiptLog): void {
+//
+// With pending, it first asks the wallet about the payments sent without a
+// known outcome, and lists those still open, which hold off payments for
+// their models. `/receipts forget <hash>` clears one by hand.
+export function registerReceiptCommands(pi: ExtensionAPI, receiptLog: FileReceiptLog, pending?: PendingPayments): void {
 	pi.registerCommand("receipts", {
-		description: "Show L402 payment receipts and spend totals",
-		handler: async (_args: string, ctx: ExtensionCommandContext) => {
+		description: "Show payment receipts, spend totals and payments still in flight (/receipts forget <hash>)",
+		handler: async (args: string, ctx: ExtensionCommandContext) => {
+			const [verb, hash] = args.trim().split(/\s+/);
+			if (pending && verb === "forget") {
+				if (!hash) {
+					ctx.ui.notify("Usage: /receipts forget <payment hash>", "error");
+					return;
+				}
+				const forgotten = await pending.forget(hash);
+				ctx.ui.notify(
+					forgotten
+						? `Cleared payment ${hash}. It no longer holds off payments; its amount still counts toward the day it was sent.`
+						: `No payment ${hash} is waiting for an outcome.`,
+					"info",
+				);
+				return;
+			}
+
+			// The review writes the receipt of any payment the wallet now
+			// shows settled, so read the receipts after it.
+			const open = pending ? await pending.review() : [];
 			const receipts = await receiptLog.readAll();
-			if (receipts.length === 0) {
+			if (receipts.length === 0 && open.length === 0) {
 				ctx.ui.notify("No payments recorded yet.", "info");
+				return;
+			}
+			const openReport = open.length > 0 ? `\n\n${formatOpenPayments(open, pending?.walletId)}` : "";
+			if (receipts.length === 0) {
+				ctx.ui.notify(`pi-402 receipts: no settled payments.${openReport}`, "warning");
 				return;
 			}
 
@@ -179,9 +216,31 @@ export function registerReceiptCommands(pi: ExtensionAPI, receiptLog: FileReceip
 				.join("\n");
 
 			ctx.ui.notify(
-				`pi-402 receipts: ${receipts.length} payment(s), ${totalSat} sat all-time, ${todaySat} sat today\n${recent}`,
-				"info",
+				`pi-402 receipts: ${receipts.length} payment(s), ${totalSat} sat all-time, ${todaySat} sat today\n${recent}${openReport}`,
+				open.length > 0 ? "warning" : "info",
 			);
 		},
 	});
+}
+
+// formatOpenPayments lists the payments sent without a known outcome, with
+// their full hashes, and how they clear. A payment sent from a wallet other
+// than walletId names that wallet: this session cannot learn its outcome.
+export function formatOpenPayments(open: PendingPaymentRecord[], walletId?: string): string {
+	const elsewhere = open.filter((r) => sentFromOtherWallet(r, walletId));
+	const lines = open.map((r) => {
+		const when = r.timestamp.replace("T", " ").slice(0, 19);
+		const from = sentFromOtherWallet(r, walletId) ? `  sent from ${r.wallet}` : "";
+		return `${when}  ${receiptPaidSat(r)} sat  ${r.model ?? "any model"}  ${r.paymentHash}${from}`;
+	});
+	const clears =
+		elsewhere.length === 0
+			? "this clears on its own once it does."
+			: 'one marked "sent from" another wallet clears on its own only in a session on that wallet.';
+	return (
+		`Sent, not yet settled or failed (${open.length}). pi-402 will not pay again for these models until the ` +
+		`wallet that sent each reports what became of it; ${clears} If you have checked that wallet, ` +
+		"/receipts forget <hash> clears one by hand.\n" +
+		lines.join("\n")
+	);
 }

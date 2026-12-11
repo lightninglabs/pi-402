@@ -16,16 +16,23 @@ import {
 	TokenCache,
 	type TokenStore,
 } from "@lightninglabs/aperture-client";
-import type { BuyerPolicy, InvoicePayer } from "@lightninglabs/aperture-core";
+import type { BuyerPolicy } from "@lightninglabs/aperture-core";
 import OpenAI from "openai";
 import { estimateTokens } from "./bundle.ts";
+import type { ScopedInvoicePayer } from "./payer.ts";
+import type { PaymentScope } from "./pending.ts";
 import { mppIntents } from "./policy.ts";
 import type { ReceiptRecord } from "./store.ts";
 import { PaymentOutcomeUnknownError } from "./wallet.ts";
 
 export interface StreamDeps {
-	payer: InvoicePayer;
+	payer: ScopedInvoicePayer;
 	policy: BuyerPolicy;
+
+	// pending, when given, is asked before every payment whether an earlier
+	// payment for the same seller and model is still without an outcome, and
+	// refuses the payment by throwing PaymentPendingError if so.
+	pending?: { assertNoneOpen(scope: PaymentScope): Promise<void> };
 
 	// wireModelId resolves a Pi-facing model id to the id sent to the seller.
 	// The extension passes one backed by the seller's model menu; without it
@@ -158,6 +165,16 @@ export function tokenRouteId(input: RequestInfo | URL, model: string): string {
 	return `${path}|${model}`;
 }
 
+// originOf returns the origin of a URL, or the URL itself when it does not
+// parse, so a scope always has a stable seller key.
+function originOf(url: string): string {
+	try {
+		return new URL(url).origin;
+	} catch {
+		return url;
+	}
+}
+
 // makeStreamSimple builds the paid provider's streamSimple. The returned
 // function owns the entire request path to the L402 proxy: it constructs an
 // OpenAI client whose fetch is a paying fetch, so 402 challenges are paid and
@@ -233,9 +250,29 @@ export function makeStreamSimple(deps: StreamDeps) {
 				// as narrowed by ours: aperture with --enablempp offers a
 				// Payment challenge alongside L402 in one merged header, and
 				// mppIntents decides whether we take it.
+				//
+				// Every payment this call makes is for this seller and
+				// model. The payer records it under that scope before the
+				// send goes out, and the policy first refuses to pay while
+				// an earlier payment in the scope has no outcome. The check
+				// runs before the budget policy counts the amount, so a
+				// refusal spends no budget.
+				const scope: PaymentScope = { origin: originOf(model.baseUrl), model: wireModel };
+				const pending = deps.pending;
+				const payer: ScopedInvoicePayer = {
+					payInvoice: (input) => deps.payer.payInvoice({ ...input, scope }),
+				};
+				const buyerPolicy: BuyerPolicy = pending
+					? {
+							assertAllowed: async (ctx) => {
+								await pending.assertNoneOpen(scope);
+								await deps.policy.assertAllowed(ctx);
+							},
+						}
+					: deps.policy;
 				const payingFetch = createPayingFetch({
-					payer: deps.payer,
-					buyerPolicy: deps.policy,
+					payer,
+					buyerPolicy,
 					tokenCache,
 					receiptCache,
 					mpp: {

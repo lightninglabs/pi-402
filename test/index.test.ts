@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
 import extension from "../src/index.ts";
+import { FileReceiptLog } from "../src/store.ts";
+import { walletIdentity } from "../src/wallet.ts";
 
 type Handler = (event: any, ctx: any) => Promise<void> | void;
 
@@ -412,4 +414,57 @@ test("a response with cached usage reaches the bundle bar through onUsage", asyn
 	} finally {
 		server.close();
 	}
+});
+
+// The extension names its wallet to the pending payments, so a payment this
+// wallet sent and no longer lists is ended, and one sent from another wallet
+// sharing the data dir is left holding.
+test("the extension ends only its own wallet's unlisted payments", async () => {
+	const calls = fakeRuntime(() => 1_000);
+	const runtime = (globalThis as any).wavewalletdkCall;
+	(globalThis as any).wavewalletdkCall = async (method: string, ...rest: unknown[]) =>
+		method === "list" ? { Activity: { Entries: [], HasMore: false } } : runtime(method, ...rest);
+
+	const ledger = new FileReceiptLog(join(process.env.PI402_DATA_DIR as string, "receipts.ndjson"));
+	const line = (attempt: string, wallet: string) => ({
+		status: "pending" as const,
+		paymentHash: (attempt === "own" ? "aa" : "bb").repeat(32),
+		attempt,
+		amountSat: 500,
+		paidSat: 503,
+		invoice: "i",
+		timestamp: "2026-01-01T00:00:00Z",
+		origin: "http://127.0.0.1:1",
+		model: "m",
+		pid: process.pid,
+		wallet,
+	});
+	for (const [attempt, wallet] of [
+		["own", walletIdentity()],
+		["other", "embedded:signet:/elsewhere"],
+	]) {
+		await ledger.storePending(line(attempt, wallet));
+		await ledger.storeOutcome({
+			status: "abandoned",
+			paymentHash: line(attempt, wallet).paymentHash,
+			attempt,
+			timestamp: "2026-01-01T00:01:00Z",
+		});
+	}
+
+	const commands = new Map<string, (args: string, ctx: any) => Promise<void>>();
+	const handlers = new Map<string, Handler>();
+	extension({
+		on: (name: string, handler: Handler) => handlers.set(name, handler),
+		registerProvider: () => {},
+		registerCommand: (name: string, cmd: any) => commands.set(name, cmd.handler),
+	} as any);
+	await handlers.get("session_start")?.({}, fakeUi().ctx);
+	await commands.get("receipts")?.("", fakeUi().ctx);
+
+	assert.ok(calls.includes("start"));
+	assert.deepEqual(
+		(await ledger.readLedger()).open.map((p) => p.record.attempt),
+		["other"],
+	);
 });

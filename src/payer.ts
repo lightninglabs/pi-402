@@ -1,12 +1,20 @@
 import type { InvoicePayer } from "@lightninglabs/aperture-core";
+import type { PaymentAttempt, PaymentScope, PendingPayments } from "./pending.ts";
 import type { BudgetPolicy } from "./policy.ts";
-import type { WalletService } from "./wallet.ts";
+import { SendFailedError, type WalletService } from "./wallet.ts";
 
 // PayInvoiceInput is the L402 buyer loop's request to pay a challenge invoice.
-interface PayInvoiceInput {
+// The provider adds scope, the seller and model the payment is for.
+export interface PayInvoiceInput {
 	invoice: string;
 	amountSat: number;
 	challengeId: string;
+	scope?: PaymentScope;
+}
+
+// ScopedInvoicePayer is an InvoicePayer that is told what a payment buys.
+export interface ScopedInvoicePayer extends InvoicePayer {
+	payInvoice(input: PayInvoiceInput): Promise<{ preimageHex: string; amountPaidSat: number }>;
 }
 
 // PaidHook is told about each payment the wallet settles.
@@ -28,10 +36,11 @@ export class MockInvoicePayer implements InvoicePayer {
 // walletdk hides the Ark↔Lightning swap: prepareSend quotes it (surfacing the
 // swap fee for the budget check), sendPrepared dispatches it, and the preimage
 // is read off the settled activity entry once the swap completes.
-export class WalletInvoicePayer implements InvoicePayer {
-	private readonly wallet: WalletService;
+export class WalletInvoicePayer implements ScopedInvoicePayer {
+	private readonly wallet: Pick<WalletService, "payInvoice">;
 	private readonly policy: QuoteCheck;
 	private readonly onPaid?: PaidHook;
+	private readonly pending?: PendingPayments;
 
 	// policy holds the daily cap to the wallet's quoted total (fees included)
 	// before the payment is dispatched. The buyer loop checks only the
@@ -41,16 +50,63 @@ export class WalletInvoicePayer implements InvoicePayer {
 	// onPaid runs after each successful payment, for display only: it is not
 	// awaited and a failure in it is swallowed, so it can never delay a
 	// payment's preimage or turn a settled payment into an error.
-	constructor(wallet: WalletService, policy: QuoteCheck, onPaid?: PaidHook) {
+	//
+	// pending, when given, records each payment in the ledger just before it
+	// is dispatched. The record ends when the wallet reports the send failed;
+	// when the outcome is unknown it stays, and holds off new payments for
+	// the same seller and model until the wallet reports what became of it.
+	constructor(
+		wallet: Pick<WalletService, "payInvoice">,
+		policy: QuoteCheck,
+		onPaid?: PaidHook,
+		pending?: PendingPayments,
+	) {
 		this.wallet = wallet;
 		this.policy = policy;
 		this.onPaid = onPaid;
+		this.pending = pending;
 	}
 
 	async payInvoice(input: PayInvoiceInput): Promise<{ preimageHex: string; amountPaidSat: number }> {
-		const result = await this.wallet.payInvoice(input.invoice, input.amountSat, (outflowSat) =>
-			this.policy.assertQuotedOutflow(input.amountSat, outflowSat),
-		);
+		const pending = this.pending;
+		let dispatched: PaymentAttempt | undefined;
+
+		let result: { preimageHex: string; amountPaidSat: number };
+		try {
+			result = await this.wallet.payInvoice(
+				input.invoice,
+				input.amountSat,
+				(outflowSat) => this.policy.assertQuotedOutflow(input.amountSat, outflowSat),
+				async ({ paymentHash, outflowSat }) => {
+					dispatched = await pending?.begin({
+						paymentHash,
+						amountSat: input.amountSat,
+						outflowSat,
+						invoice: input.invoice,
+						scope: input.scope,
+					});
+				},
+			);
+		} catch (err) {
+			if (pending && dispatched !== undefined) {
+				if (err instanceof SendFailedError) {
+					// Nothing reached the seller.
+					await pending.fail(dispatched, err.message).catch((storeErr) => {
+						console.warn(`pi-402: could not record the failed payment ${dispatched?.paymentHash}:`, storeErr);
+					});
+				} else {
+					// The outcome is unknown: the record stays and holds.
+					await pending.abandon(dispatched).catch((storeErr) => {
+						console.warn(`pi-402: could not record the abandoned payment ${dispatched?.paymentHash}:`, storeErr);
+					});
+				}
+			}
+			throw err;
+		}
+
+		if (pending && dispatched !== undefined) {
+			pending.settled(dispatched);
+		}
 
 		if (this.onPaid) {
 			const hook = this.onPaid;

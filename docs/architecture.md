@@ -84,10 +84,11 @@ receipt ledger, the stream translation).
 | `makeStreamSimple` (`provider.ts`) | The mapping from Pi's `Context` to an OpenAI chat request, the mapping from the SSE reply to Pi stream events, the model-id table `BASETEN_MODEL_SLUGS`, the per-model token route (`tokenRouteId`). | The 402 handling, which is inside the paying `fetch`; the wallet. |
 | `BlockWriter` (`provider.ts`) | Which content block is open, buffered tool-call argument text, the map from upstream tool-call index to content index. One instance per call. | The `AssistantMessage` lifetime; `makeStreamSimple` creates it. |
 | `buildBudgetPolicy` (`policy.ts`) | The per-request ceiling, the daily ceiling, the in-memory daily counter and its UTC day key. Also the scheme and intent selection (`paymentScheme`, `mppIntents`). | The ledger contents (`FileReceiptLog`), and the decision of when to ask (the paying `fetch` calls `assertAllowed`). |
-| `WalletInvoicePayer`, `MockInvoicePayer` (`payer.ts`) | Nothing mutable. Both implement `InvoicePayer.payInvoice`. | Any wallet state; the wallet payer forwards to `WalletService`. |
+| `WalletInvoicePayer`, `MockInvoicePayer` (`payer.ts`) | Nothing mutable. Both implement `InvoicePayer.payInvoice`. | Any wallet state; the wallet payer forwards to `WalletService`, and records each send through `PendingPayments`. |
+| `PendingPayments` (`pending.ts`) | Which sends this process is still waiting on, the check that refuses a payment while an earlier one for the same seller and model has no outcome, and settling such a payment against the wallet's send history. | The ledger lines themselves (`FileReceiptLog`). |
 | `WalletService` (`wallet.ts`) | The backend choice (embedded or sidecar), the `ready` and `runtimeExited` flags, wallet creation and unlock, seed backup file, the quote-then-send sequence, the preimage wait. | Keys, swaps, and the Ark and Lightning protocols: those are Wavelength. |
 | `FileTokenStore`, `FileCredentialStore` (`store.ts`) | `tokens.json` and `credentials.json`: contents, permissions, merge-on-write, quarantine of corrupt files. | Cache keys and expiry values: the buyer loop chooses them. |
-| `FileReceiptLog` (`store.ts`) | `receipts.ndjson`: append, tolerant read, the UTC day sum. | What a receipt contains: `ClientReceipt` comes from the buyer loop; the extension adds `model`. |
+| `FileReceiptLog` (`store.ts`) | `receipts.ndjson`: append, tolerant read, folding pending lines and outcomes by attempt, the UTC day sum. | What a receipt contains: `ClientReceipt` comes from the buyer loop; the extension adds `model`. |
 | `registerWalletCommands`, `registerReceiptCommands` (`commands.ts`) | The `/wallet`, `/deposit`, `/fund`, `/balance` and `/receipts` handlers, `formatWalletStatus` and `parseFundAmount`. | Any state. Handlers call into `WalletService` and `FileReceiptLog`. |
 
 ### What the extension does not own
@@ -409,9 +410,10 @@ through, and the wallet sends part of the ceiling as a whole-sat
 - **Synchronous section.** After the ledger read, the check and counter update
   contain no `await`, so concurrent assertions in one process cannot interleave
   between the check and the update.
-- **Cross-process bound.** Spends asserted but not yet in the ledger in other
-  processes are not visible. The overshoot is bounded by the sum of those
-  processes' in-flight amounts, each at most the per-request cap.
+- **Cross-process bound.** A send is written to the ledger just before it is
+  dispatched. Amounts other processes have asserted but not yet dispatched are
+  not visible; the overshoot is bounded by their sum, each at most the
+  per-request cap.
 
 The policy runs on the seller's stated `amountSat`. Once the wallet has quoted
 the payment, `assertQuotedOutflow(statedSat, outflowSat)` checks the daily cap
@@ -440,7 +442,8 @@ flowchart TD
     L -->|"ok"| K{"outflow > confirmed balance?"}
     K -->|"yes"| X2["assertCanAfford throws, nothing sent"]
     K -->|"no"| E["subscribe, IncludeExisting true"]
-    E --> F["sendPrepared(SendIntentID)"]
+    E --> P["beforeDispatch: pending line in the ledger"]
+    P --> F["sendPrepared(SendIntentID)"]
     F --> G["readPreimageWasm or readPreimageRest"]
     G -->|"entry for PaymentHash has Preimage"| H["return preimageHex, amountPaidSat = outflow"]
     G -->|"Status failed"| Y["throw SendFailedError"]
@@ -484,7 +487,8 @@ out, the stream ends or gaps, or the dispatch call itself throws) does not mean
 no money moved, and throws `PaymentOutcomeUnknownError`, with the original
 error on `cause`. The buyer loop does not retry after the throw, and the OpenAI
 SDK retries are disabled (see [The request pipeline](#the-request-pipeline)),
-so the failure surfaces to Pi as an error event.
+so the failure surfaces to Pi as an error event. The payment stays open in the
+ledger (see [Payments without an outcome](#payments-without-an-outcome)).
 
 Pi restarts a failed turn on error text that looks like a passing fault
 ("timed out", "terminated", a bare 5xx number, and more). A payment whose
@@ -495,6 +499,92 @@ the paying fetch (`paymentHold`) and reports that message to Pi word for word.
 
 `MockInvoicePayer` skips all of this: it returns a fixed 32-byte zero preimage
 and the stated amount.
+
+## Payments without an outcome
+
+`WalletInvoicePayer` writes a `status: "pending"` line to the receipt ledger
+just before the send is dispatched (the wallet's `beforeDispatch` hook), with
+the payment hash, a random attempt id, the quoted outflow, the seller origin
+and wire model, the process id, and the wallet (`walletIdentity`: the
+gateway address, or the network and the wallet directory resolved through
+symlinks). If the write fails, nothing is sent.
+
+Each invoice is sent at most once. If the ledger already has a line of any
+kind for the payment hash (pending, failed, abandoned, forgotten, or a
+receipt), from any session or wallet, `begin` refuses with
+`InvoiceReusedError` before writing or sending anything. Two sessions can
+both pass that check, so after writing its line `begin` reads the ledger
+again and goes ahead only if its line is the first for the hash; otherwise
+it writes `"failed"` for its own line (nothing was sent) and refuses. If the
+ledger cannot be read back, it ends its line the same way and throws. The
+message names no amount and avoids Pi's retry phrases. An honest seller
+sends a fresh invoice with every challenge, so this refuses only a seller
+that sends one again, and nothing about an earlier send can be taken for a
+later one.
+
+```mermaid
+flowchart TD
+    A["pending line written, send dispatched"] --> B{"payInvoice"}
+    B -->|"preimage"| C["buyer loop writes the receipt: settled"]
+    B -->|"SendFailedError"| D["failed line: ended"]
+    B -->|"PaymentOutcomeUnknownError"| E["line stays open"]
+    E --> F{"next payment for that seller and model,<br/>/receipts, or session start"}
+    F --> G["WalletService.lookupSend(hash)"]
+    G -->|"settled, preimage matches"| C2["reconciled receipt written, dated when sent"]
+    G -->|"failed, or not in history and older than the live window<br/>(same wallet only)"| D
+    G -->|"pending, unreadable, or lookup error"| H["PaymentPendingError, payment refused"]
+```
+
+- **Scope.** The hold is per seller origin and wire model, the pair the paid
+  token is cached under. A stuck payment for one model leaves other models
+  free.
+- **Before the budget.** The provider's per-call policy runs
+  `assertNoneOpen` before `assertAllowed`, so a refused payment spends no
+  budget.
+- **Live payments.** A line this process is still waiting on, or one written
+  by another running process in the last `PREIMAGE_TIMEOUT_MS` plus a minute
+  and not marked `"abandoned"`, does not hold anything off; it only counts
+  toward the cap. A process writes `"abandoned"` when it stops waiting.
+- **Not in the history.** The wallet may list a send only once its pay worker
+  runs, so a line the history does not show keeps holding until it is older
+  than that same window.
+- **Other wallets.** Sessions on different wallets can share
+  `PI402_DATA_DIR`. Only a session on the wallet named in the line takes a
+  failure, or a send its history does not show, as the outcome; any other
+  wallet leaves the line holding. A settle with a matching preimage ends it
+  whichever wallet reports it. A line with no wallet is taken to be this
+  session's. `/receipts` names the wallet of a line sent from another one.
+  waved's status names no wallet, so a gateway is named by its address, with
+  every loopback host written as `localhost`; a gateway that is not an
+  `http://` or `https://` URL is refused at startup.
+- **Per attempt.** Each send is an attempt with its own id, and every
+  `"failed"`, `"forgotten"`, `"abandoned"` line and reconciled receipt names
+  the attempt it ends or marks, and touches no other. The payer never sends
+  an invoice twice, but a ledger can still hold two attempts of one hash
+  (written by an earlier build, or by hand); each is then a payment of its
+  own, and an outcome written for one, however late, does not end the
+  other. The buyer loop's receipt knows only the payment hash; it ends
+  the newest attempt for that hash open when it is written, which is the
+  send just made.
+- **Every row.** The wallet's history can hold several rows for one hash: a
+  credit top-up row, which is skipped, and a send per attempt where a hash
+  was sent more than once. `lookupSend`
+  reads them all and combines them: settled if a row's preimage hashes to
+  the payment, pending if any row is pending or the history was not read to
+  the end (ten pages of 100), failed only if every row failed, absent only if
+  none matched. A newer send that failed does not end an older one still
+  paying.
+- **Counted once.** Two sessions can both write the receipt of a late settle.
+  Such a receipt has `reconciled: true`, and the ledger counts it once, and not
+  at all next to the buyer loop's own receipt for the same hash.
+- **The cap.** `spentTodaySat` counts open lines at their quoted outflow, so a
+  restart does not forget a payment that may still settle.
+- **Messages.** `PaymentOutcomeUnknownError` and `PaymentPendingError` avoid
+  every phrase Pi's retry classifier matches, so Pi does not restart the turn.
+- **By hand.** `/receipts forget <hash>` writes a `"forgotten"` line for
+  each open send of the hash that `/receipts` lists; a send a running session
+  is still waiting on is left alone. The payment stops holding anything off
+  and still counts toward the day it was sent.
 
 ## Storage
 
@@ -507,7 +597,7 @@ fresh.
 | --- | --- | --- | --- | --- |
 | `tokens.json` | `FileTokenStore` | One JSON object, `version: 1`, map of tokens | Read, merge, write to a unique tmp file with mode `0o600`, `rename` over the target | Missing: empty. Corrupt: renamed to `*.corrupt`, empty. Other error: `get` returns `null`, `put` throws. |
 | `credentials.json` | `FileCredentialStore` | One JSON object, `version: 1`, map of credentials | Same as tokens; `delete` shares the rewrite | Same as tokens; `delete` on an unreadable store logs and returns. |
-| `receipts.ndjson` | `FileReceiptLog` | One JSON line per receipt, per payment dispatched before its outcome is known (`status: "pending"`), and per later line about one (`"failed"` ends it without a receipt; `"forgotten"` and `"abandoned"` mark it). A receipt written from the wallet's history has `reconciled: true` and counts only when no other receipt for its hash is kept | `appendFile` of one line, after a newline if the last line is torn, then `chmod 0o600` | Missing: empty. A trailing partial line, lines without a string `paymentHash` and `timestamp`, and an unknown `status` are skipped. |
+| `receipts.ndjson` | `FileReceiptLog` | One JSON line per receipt, per payment dispatched before its outcome is known (`status: "pending"`), and per later line about one (`"failed"` ends it without a receipt; `"forgotten"` and `"abandoned"` mark it), each naming the attempt it is about. A receipt written from the wallet's history has `reconciled: true` and counts only when no other receipt for its hash is kept | `appendFile` of one line, after a newline if the last line is torn, then `chmod 0o600` | Missing: empty. A trailing partial line, lines without a string `paymentHash` and `timestamp`, and an unknown `status` are skipped. |
 
 The data directory is created with mode `0o700` on first write. All three files
 hold bearer material (a macaroon and preimage, an `Authorization` header, or
@@ -579,7 +669,7 @@ band from inference, and the agent never sees their output.
 | `/balance` | `WalletService.confirmedBalanceSat` | A notification with the balance. |
 | `/deposit` | `WalletService.depositAddress` | An on-chain boarding address. |
 | `/fund <sats>` | `parseFundAmount`, `WalletService.receiveInvoice` | A Lightning invoice. Rejects a missing or non-positive whole number; strips `_` and `,`. |
-| `/receipts` | `FileReceiptLog.readAll` | The count, the all-time total, today's total, and the last 10 receipts, newest first, with the first 12 characters of each payment hash. |
+| `/receipts` | `PendingPayments.review`, `FileReceiptLog.readAll` | The count, the all-time total, today's total, and the last 10 receipts, newest first, with the first 12 characters of each payment hash. Then any payment sent without a known outcome, with its full hash. `/receipts forget <hash>` clears one of those by hand. |
 
 `/receipts` is registered only when `receiptLog` exists, so it is absent in
 mock mode. The other four are always registered, and in mock mode they fail
@@ -608,9 +698,11 @@ Rules a caller can get wrong:
   tested). The policy's synchronous section keeps the daily accounting correct
   in that case.
 - **A timeout is not a refund.** `PREIMAGE_TIMEOUT_MS` expiring means the
-  preimage was not seen in time. The send may still settle later, and the
-  token that payment bought is not stored, because the buyer loop never got the
-  preimage.
+  preimage was not seen in time. The send may still settle later. It holds off
+  new payments for its seller and model until it does (see
+  [Payments without an outcome](#payments-without-an-outcome)), but the token
+  it bought is not stored: the buyer loop never got the preimage, and the
+  payer never sees the macaroon.
 - **Abort does not cancel a payment.** `options.signal` aborts the OpenAI
   request. A `payInvoice` already past `sendPrepared` is not cancelled by it.
 - **The daily counter outlives failures.** See [Budget policy](#budget-policy).

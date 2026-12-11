@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import nodeFs, { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import nodeFs, { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { formatSat } from "./format.ts";
 import { maxSatPerRequest, maxSatPerSend, perPaymentLimitMessage, unknownFeeLimitMessage } from "./policy.ts";
 import { dataDir } from "./store.ts";
@@ -80,6 +80,11 @@ export interface PayResult {
 // dispatched, and refuses it by throwing.
 export type OutflowCheck = (outflowSat: number) => void | Promise<void>;
 
+// DispatchHook runs after every check has passed and just before the send is
+// dispatched, with the quoted payment hash and total outflow. If it throws,
+// nothing is sent.
+export type DispatchHook = (info: { paymentHash: string; outflowSat: number }) => void | Promise<void>;
+
 // WalletStatus is what /wallet shows. arrivingSat counts on-chain deposits
 // only, since the daemon fills pending_in from boarding outputs.
 export interface WalletStatus {
@@ -113,7 +118,7 @@ export function parseWalletStatus(raw: any): WalletStatus {
 
 // PREIMAGE_TIMEOUT_MS bounds how long a send may take to settle before the
 // payer gives up. Ark↔Lightning swaps take seconds; minutes means stuck.
-const PREIMAGE_TIMEOUT_MS = 120_000;
+export const PREIMAGE_TIMEOUT_MS = 120_000;
 
 // SendLookup is what the wallet knows about one outbound payment, found by
 // its payment hash in the wallet's activity history. "absent" means the
@@ -176,6 +181,11 @@ export class WalletService {
 		const password = resolveWalletPassword();
 
 		this.gateway = process.env.PI402_WALLETD_GATEWAY;
+		if (this.gateway && !parseGateway(this.gateway)) {
+			throw new Error(
+				"pi-402: PI402_WALLETD_GATEWAY must be an http:// or https:// URL, for example http://localhost:10031.",
+			);
+		}
 		if (this.gateway) {
 			// Sidecar mode: the daemon is already running. Only unlock (or
 			// create, on the very first run) when the wallet is not already
@@ -359,11 +369,26 @@ export class WalletService {
 	// payment is dispatched, so the daily cap is held to the same total; it
 	// refuses by throwing.
 	//
+	// beforeDispatch, when given, runs just before the send is dispatched, so
+	// the caller can record the payment first; if it throws, nothing is sent.
+	//
 	// Once the send is dispatched, a failure other than the wallet marking the
 	// send failed throws PaymentOutcomeUnknownError: the money may still move,
 	// and the caller must not pay again for the same request.
-	async payInvoice(invoice: string, _amountSat: number, checkOutflow?: OutflowCheck): Promise<PayResult> {
-		return this.payWithCeiling(invoice, maxSatPerRequest(), "PI402_MAX_SAT_PER_REQUEST", undefined, checkOutflow);
+	async payInvoice(
+		invoice: string,
+		_amountSat: number,
+		checkOutflow?: OutflowCheck,
+		beforeDispatch?: DispatchHook,
+	): Promise<PayResult> {
+		return this.payWithCeiling(
+			invoice,
+			maxSatPerRequest(),
+			"PI402_MAX_SAT_PER_REQUEST",
+			undefined,
+			checkOutflow,
+			beforeDispatch,
+		);
 	}
 
 	// sendInvoice pays a BOLT11 invoice on a person's behalf, for the /send
@@ -384,6 +409,7 @@ export class WalletService {
 		ceilingEnv: string,
 		confirm?: (outflowSat: number) => Promise<boolean>,
 		checkOutflow?: OutflowCheck,
+		beforeDispatch?: DispatchHook,
 	): Promise<PayResult> {
 		if (this.gateway) {
 			const { quote, outflow } = await boundedQuote(
@@ -414,6 +440,7 @@ export class WalletService {
 			const paymentHash = String(quote.payment_hash);
 			const stream = await this.openWalletStreamRest();
 			try {
+				await beforeDispatch?.({ paymentHash, outflowSat: outflow });
 				const preimageHex = await afterDispatch(paymentHash, async () => {
 					await this.rest("/v1/wallet/send", { send_intent_id: quote.send_intent_id });
 					return this.readPreimageRest(stream, paymentHash);
@@ -450,6 +477,7 @@ export class WalletService {
 		const paymentHash = String(quote.PaymentHash);
 		const handle: SubscriptionHandle = await call("subscribe", { IncludeExisting: true });
 		try {
+			await beforeDispatch?.({ paymentHash, outflowSat: outflow });
 			const preimageHex = await afterDispatch(paymentHash, async () => {
 				await call("sendPrepared", { SendIntentID: quote.SendIntentID });
 				return this.readPreimageWasm(handle, paymentHash);
@@ -878,6 +906,57 @@ function walletDataDir(): string {
 	return process.env.PI402_WALLET_DIR ?? join(dataDir(), "wallet");
 }
 
+// walletIdentity names the wallet the environment selects, for the payments
+// it sends: the gateway address in sidecar mode, otherwise the network and
+// the wallet directory. Two sessions sharing PI402_DATA_DIR can run different
+// wallets, and only the wallet that sent a payment can say it never saw it.
+// The same wallet must get the same name however it is spelled, so the
+// directory is resolved through symlinks and the gateway is reduced to its
+// scheme, port and path, with every loopback host written one way and any
+// user or password left out. waved's status names no wallet, only the
+// network, so the address is the best name a gateway has.
+export function walletIdentity(): string {
+	const gateway = process.env.PI402_WALLETD_GATEWAY;
+	if (gateway) {
+		const url = parseGateway(gateway);
+		if (!url) {
+			// Startup refuses such a gateway, so nothing is sent under it.
+			return "gateway:invalid";
+		}
+		const host = LOOPBACK_HOSTS.has(url.hostname) ? "localhost" : url.hostname;
+		const port = url.port ? `:${url.port}` : "";
+		return `gateway:${url.protocol}//${host}${port}${url.pathname.replace(/\/+$/, "")}`;
+	}
+	return `embedded:${process.env.PI402_NETWORK ?? "regtest"}:${realPath(walletDataDir())}`;
+}
+
+// LOOPBACK_HOSTS are the spellings of this machine a gateway URL can use.
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+// parseGateway reads PI402_WALLETD_GATEWAY as an http or https URL. Anything
+// else, such as a host and port with no scheme, is not one.
+export function parseGateway(raw: string): URL | undefined {
+	try {
+		const url = new URL(raw);
+		return url.protocol === "http:" || url.protocol === "https:" ? url : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+// realPath resolves a path through symlinks. The wallet directory may not
+// exist before the first start, so the nearest part of it that does is
+// resolved and the rest appended.
+function realPath(path: string): string {
+	const full = resolve(path);
+	try {
+		return realpathSync(full);
+	} catch {
+		const parent = dirname(full);
+		return parent === full ? full : join(realPath(parent), basename(full));
+	}
+}
+
 // SEED_FILE is the name the generated mnemonic is written under.
 const SEED_FILE = "seed.txt";
 
@@ -1134,7 +1213,8 @@ export class PaymentOutcomeUnknownError extends Error {
 	constructor(paymentHash: string, cause?: unknown) {
 		super(
 			`pi-402: a Lightning payment (hash ${paymentHash}) was sent but has not settled, so money may be in ` +
-				"flight. Check your wallet before asking again.",
+				"flight. pi-402 will not pay for this model again until the wallet reports what became of it. Run " +
+				"/receipts to check on it.",
 			{ cause },
 		);
 		this.name = "PaymentOutcomeUnknownError";
