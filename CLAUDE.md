@@ -28,6 +28,8 @@ Ships as a single extension — Pi core is not modified.
 - `src/pending.ts`: `PendingPayments` records each send in the ledger before
   dispatch, refuses a new payment for the same seller and model while one has
   no outcome, and settles such payments against the wallet's send history.
+- `src/purchases.ts`: `ScopePurchases` lets one call at a time buy a token
+  for a seller and model; the others wait and reuse it.
 - `src/commands.ts` — `/wallet`, `/deposit`, `/fund`, `/balance`, `/receipts`
   slash commands.
 - `scripts/stage-wasm.sh` — copies a built Wavelength `bin/wasm` into `./wasm`
@@ -60,6 +62,14 @@ Ships as a single extension — Pi core is not modified.
   failed is `PaymentOutcomeUnknownError`, whose message Pi's turn retry does
   not match. No new payment for the same seller and model starts until the
   wallet reports what became of it (`pending.ts`).
+- Within one process, one call at a time buys a token for a seller and
+  model. A call that reached a payment while another was buying sends its
+  request again instead of paying the challenge it held, with the token
+  bought if that purchase succeeded (`purchases.ts`).
+- A token no response has brought a chunk with (and then ended, or been
+  stopped by the user) is not paid for again while it is new
+  (`REFUSED_TOKEN_HOLD_MS`): the call ends with `SellerRefusedTokenError`,
+  which Pi does not retry.
 - Each invoice is sent at most once: a payment hash that already has a line
   in the receipt ledger, from any session or wallet, is refused before
   dispatch (`InvoiceReusedError`).
