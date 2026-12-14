@@ -33,6 +33,14 @@ test("formatFooter shows pending amounts after the spendable balance, only when 
 	assert.equal(formatFooter(10_000, 80_400, { outSat: 0, inSat: 0 }), "⚡ 10,000 sat ($8.04)");
 });
 
+test("formatFooter puts the expiry marker after the pending amounts and before the bundle bar", () => {
+	assert.equal(
+		formatFooter(10_000, undefined, { outSat: 7_000, inSat: 0 }, "▰▱ ~1k/2k tok", "expires ~Dec 20"),
+		"⚡ 10,000 sat · 7,000 pending · expires ~Dec 20 · ▰▱ ~1k/2k tok",
+	);
+	assert.equal(formatFooter(10_000, undefined, undefined, undefined, undefined), "⚡ 10,000 sat");
+});
+
 test("parseSpot accepts a positive amount and rejects junk", () => {
 	assert.equal(parseSpot({ data: { amount: "80400.12" } }), 80_400.12);
 	assert.equal(parseSpot({ data: { amount: "abc" } }), undefined);

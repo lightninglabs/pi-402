@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { formatWalletStatus, parseFundAmount, parseSendInvoice, registerWalletCommands } from "../src/commands.ts";
 import { EXPIRY_NOTICE_HORIZON_BLOCKS, type ExpirySnapshot, summarizeExpiry } from "../src/expiry.ts";
+import { Footer } from "../src/footer.ts";
 
 test("parseFundAmount reads a plain sat amount", () => {
 	assert.equal(parseFundAmount("50000"), 50_000);
@@ -161,10 +162,17 @@ function walletCommand(vtxoExpiry: () => Promise<ExpirySnapshot>, timeoutMs?: nu
 	const handlers = new Map<string, (args: string, ctx: any) => Promise<void>>();
 	const pi = { registerCommand: (name: string, cmd: any) => handlers.set(name, cmd.handler) };
 	const wallet = { status: async () => ({ ...empty, spendableSat: 1_000 }), vtxoExpiry };
-	registerWalletCommands(pi as any, wallet as any, timeoutMs);
 	const notices: string[] = [];
-	const ctx = { ui: { setStatus: () => {}, notify: (message: string) => notices.push(message) } };
-	return { run: () => handlers.get("wallet")?.("", ctx), notices };
+	const statuses: string[] = [];
+	const ctx = {
+		ui: {
+			setStatus: (_key: string, text: string) => statuses.push(text),
+			notify: (message: string) => notices.push(message),
+		},
+	};
+	const footer = new Footer(() => ctx.ui as any);
+	registerWalletCommands(pi as any, wallet as any, footer, timeoutMs);
+	return { run: () => handlers.get("wallet")?.("", ctx), notices, statuses, footer };
 }
 
 test("/wallet shows the expiry it reads from the wallet", async () => {
@@ -208,4 +216,55 @@ test("/wallet waits for an expiry read that answers within the bound", async () 
 test("/wallet shows today's date, not a past one, for a batch past its height", () => {
 	const text = formatWalletStatus({ ...empty, spendableSat: 1_000 }, summarizeExpiry(expiring(-500)), NOW);
 	assert.match(text, /expires {4}1,000 sat at block 9,500, 2026-12-11 \(now\)/);
+});
+
+test("/wallet keeps the footer's expiry marker in step with what it shows", async () => {
+	const near = walletCommand(async () => expiring(100));
+	await near.run();
+	assert.match(near.statuses.at(-1) ?? "", /^⚡ 1,000 sat · expires ~[A-Z][a-z]{2} \d{1,2}$/);
+
+	const far = walletCommand(async () => expiring(4_320));
+	await far.run();
+	assert.equal(far.statuses.at(-1), "⚡ 1,000 sat");
+});
+
+test("a payment while /wallet waits on its expiry read keeps the newer balance", async () => {
+	let answer: ((snapshot: ExpirySnapshot) => void) | undefined;
+	const command = walletCommand(
+		() =>
+			new Promise((resolve) => {
+				answer = resolve;
+			}),
+		1_000,
+	);
+	const done = command.run();
+	while (!answer) {
+		await new Promise((resolve) => setImmediate(resolve));
+	}
+	assert.equal(command.statuses.at(-1), "⚡ 1,000 sat");
+
+	// A payment lands while the expiry read hangs, and the payment hook
+	// draws the balance it reads after it, as readBalance does.
+	const read = command.footer.beginRead();
+	command.footer.show({ ...empty, spendableSat: 600 }, read);
+	answer(expiring(100));
+	await done;
+	assert.match(command.statuses.at(-1) ?? "", /^⚡ 600 sat · expires/);
+});
+
+test("/send keeps the footer's expiry marker", async () => {
+	const handlers = new Map<string, (args: string, ctx: any) => Promise<void>>();
+	const pi = { registerCommand: (name: string, cmd: any) => handlers.set(name, cmd.handler) };
+	const wallet = {
+		sendInvoice: async () => ({ amountPaidSat: 100, preimageHex: "ab".repeat(32) }),
+		status: async () => ({ ...empty, spendableSat: 1_000 }),
+	};
+	const statuses: string[] = [];
+	const ctx = { ui: { setStatus: (_key: string, text: string) => statuses.push(text), notify: () => {} } };
+	const footer = new Footer(() => ctx.ui as any);
+	await footer.marker.update(async () => ({ summary: summarizeExpiry(expiring(100)) }));
+	registerWalletCommands(pi as any, wallet as any, footer);
+	await handlers.get("send")?.(`lnbc100u1${SAMPLE_BODY}`, ctx);
+	assert.deepEqual(statuses, [`⚡ 1,000 sat · ${footer.marker.current()}`]);
+	assert.match(statuses[0], /expires ~[A-Z][a-z]{2} \d{1,2}$/);
 });

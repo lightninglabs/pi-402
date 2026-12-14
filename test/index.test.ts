@@ -3,7 +3,7 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, test } from "node:test";
-import { EXPIRY_NOTICE_HORIZON_BLOCKS } from "../src/expiry.ts";
+import { EXPIRY_MARKER_POLL_MS, EXPIRY_NOTICE_HORIZON_BLOCKS } from "../src/expiry.ts";
 import extension from "../src/index.ts";
 
 type Handler = (event: any, ctx: any) => Promise<void> | void;
@@ -546,44 +546,47 @@ async function waitFor(done: () => boolean, ms = 5_000): Promise<void> {
 	}
 }
 
-// syncingRuntime is a wallet whose first status and list calls see nothing
-// yet, as during a seed restore, and whose later ones see a 1,000 sat VTXO
-// expiring blocksLeft blocks past the tip. It counts the list calls.
-function syncingRuntime(blocksLeft: number, firstListEmpty: boolean) {
+// syncingRuntime is a wallet whose status and list calls see nothing until
+// its first sync, as during a seed restore, and from then on see a 1,000 sat
+// VTXO expiring blocksLeft blocks past the tip. It syncs after its second
+// status call (the ready poll and the first footer read) unless
+// syncedAtStart. Each expiry check that warns shows one notice, so a second
+// check shows up as a second notice.
+function syncingRuntime(blocksLeft: number, syncedAtStart: boolean) {
 	const tip = 250_000;
 	let statuses = 0;
-	const counts = { list: 0 };
+	const synced = () => syncedAtStart || statuses > 2;
 	fakeRuntime(() => 1_000, 0, {
-		status: async () => ({ Ready: true, Balance: { ConfirmedSat: statuses++ < 2 ? 0 : 1_000 } }),
+		status: async () => {
+			statuses++;
+			return { Ready: true, Balance: { ConfirmedSat: statuses > 2 ? 1_000 : 0 } };
+		},
 		getInfo: async () => ({ BlockHeight: tip, ServerInfo: { FreeRefreshWindowBlocks: 0 } }),
 		list: async () => {
-			counts.list++;
-			const rows =
-				firstListEmpty && counts.list === 1
-					? []
-					: [{ Outpoint: "aa:0", AmountSat: 1_000, Status: "live", BatchExpiry: tip + blocksLeft }];
+			const rows = synced()
+				? [{ Outpoint: "aa:0", AmountSat: 1_000, Status: "live", BatchExpiry: tip + blocksLeft }]
+				: [];
 			return { View: "vtxos", VTXOs: { VTXOs: rows, Total: rows.length } };
 		},
 	});
-	return counts;
 }
 
 test("session_start checks the expiry once more after the first sync when the first check found nothing", async () => {
-	const counts = syncingRuntime(10, true);
+	syncingRuntime(10, false);
 	const ui = noticeUi();
 	await loadExtension().get("session_start")?.({}, ui.ctx);
 	await settle();
-	assert.equal(counts.list, 1);
 	assert.deepEqual(ui.notices, []);
 
 	await waitFor(() => ui.notices.length > 0);
-	assert.equal(counts.list, 2);
 	assert.equal(ui.notices.length, 1);
 	assert.match(ui.notices[0].message, /reaches its batch expiry/);
 });
 
 test("session_start does not check again when the first check found the VTXOs", async () => {
-	const counts = syncingRuntime(10, false);
+	// The balance still reads zero at start, so the footer poll runs, but
+	// the VTXOs are already listed.
+	syncingRuntime(10, true);
 	const ui = noticeUi();
 	await loadExtension().get("session_start")?.({}, ui.ctx);
 	await settle();
@@ -592,6 +595,240 @@ test("session_start does not check again when the first check found the VTXOs", 
 	// Past the first footer poll, by which the balance has synced.
 	await new Promise((resolve) => setTimeout(resolve, 2_500));
 	await settle();
-	assert.equal(counts.list, 1);
 	assert.equal(ui.notices.length, 1);
+});
+
+// markerWallet is a synced wallet with one VTXO, 1,000 sat to start, whose
+// balance, expiry and list behavior the test can change between reads. A
+// zero balance lists no VTXOs.
+function markerWallet(freeWindowBlocks: number) {
+	const tip = 250_000;
+	const state = {
+		balanceSat: 1_000,
+		blocksLeft: 10,
+		list: "ok" as "ok" | "fail" | "stall",
+	};
+	fakeRuntime(() => state.balanceSat, 0, {
+		getInfo: async () => ({ BlockHeight: tip, ServerInfo: { FreeRefreshWindowBlocks: freeWindowBlocks } }),
+		list: async () => {
+			if (state.list === "fail") {
+				throw new Error("wallet actor not initialized");
+			}
+			if (state.list === "stall") {
+				return new Promise(() => {});
+			}
+			const row = {
+				Outpoint: "aa:0",
+				AmountSat: state.balanceSat,
+				Status: "live",
+				BatchExpiry: tip + state.blocksLeft,
+			};
+			const rows = state.balanceSat > 0 ? [row] : [];
+			return { View: "vtxos", VTXOs: { VTXOs: rows, Total: rows.length } };
+		},
+	});
+	return state;
+}
+
+// footerAfterStart starts a session on the wallet and returns the footer
+// statuses it drew once the detached reads have finished.
+async function footerAfterStart(): Promise<string[]> {
+	const ui = fakeUi();
+	await loadExtension().get("session_start")?.({}, ui.ctx);
+	await settle();
+	return ui.statuses;
+}
+
+const MARKER = / · expires ~[A-Z][a-z]{2} \d{1,2}$/;
+
+test("the footer marks funds from the notice horizon, and not a block before", async () => {
+	for (const [blocksLeft, shown] of [
+		[EXPIRY_NOTICE_HORIZON_BLOCKS, true],
+		[EXPIRY_NOTICE_HORIZON_BLOCKS + 1, false],
+	] as const) {
+		delete (globalThis as any)[WALLET_KEY];
+		markerWallet(0).blocksLeft = blocksLeft;
+		const statuses = await footerAfterStart();
+		assert.equal(MARKER.test(statuses.at(-1) ?? ""), shown, `${blocksLeft} blocks left: ${statuses.at(-1)}`);
+	}
+});
+
+test("the footer marks funds once the free-refresh window opens, before the horizon", async () => {
+	const window = EXPIRY_NOTICE_HORIZON_BLOCKS + 300;
+	for (const [blocksLeft, shown] of [
+		[window, true],
+		[window + 1, false],
+	] as const) {
+		delete (globalThis as any)[WALLET_KEY];
+		markerWallet(window).blocksLeft = blocksLeft;
+		const statuses = await footerAfterStart();
+		assert.equal(MARKER.test(statuses.at(-1) ?? ""), shown, `${blocksLeft} blocks left: ${statuses.at(-1)}`);
+	}
+});
+
+test("the footer marker clears once a refresh moves the expiry", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	const state = markerWallet(144);
+	const ui = fakeUi();
+	await loadExtension().get("session_start")?.({}, ui.ctx);
+	await settle();
+	assert.match(ui.statuses.at(-1) ?? "", MARKER);
+
+	// The wallet refreshed the batch: the expiry is far off now.
+	state.blocksLeft = 4_000;
+	t.mock.timers.tick(EXPIRY_MARKER_POLL_MS - 1);
+	await settle();
+	assert.match(ui.statuses.at(-1) ?? "", MARKER);
+
+	t.mock.timers.tick(1);
+	await settle();
+	assert.equal(ui.statuses.at(-1), "⚡ 1,000 sat");
+});
+
+test("a failed or stalled expiry read leaves the footer as it was", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	const state = markerWallet(144);
+	const ui = fakeUi();
+	await loadExtension().get("session_start")?.({}, ui.ctx);
+	await settle();
+	const marked = ui.statuses.at(-1);
+	assert.match(marked ?? "", MARKER);
+	const drawn = ui.statuses.length;
+
+	for (const list of ["fail", "stall"] as const) {
+		state.list = list;
+		t.mock.timers.tick(EXPIRY_MARKER_POLL_MS);
+		await settle();
+		assert.equal(ui.statuses.length, drawn, list);
+		assert.equal(ui.statuses.at(-1), marked, list);
+	}
+});
+
+test("a failed expiry read at start shows no marker", async () => {
+	markerWallet(144).list = "fail";
+	const statuses = await footerAfterStart();
+	assert.deepEqual(statuses, ["⚡ 1,000 sat"]);
+});
+
+test("session_shutdown stops the marker timer", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	const state = markerWallet(144);
+	const ui = fakeUi();
+	const handlers = loadExtension();
+	await handlers.get("session_start")?.({}, ui.ctx);
+	await settle();
+	await handlers.get("session_shutdown")?.({ reason: "new" }, {});
+
+	state.blocksLeft = 4_000;
+	t.mock.timers.tick(EXPIRY_MARKER_POLL_MS);
+	await settle();
+	assert.match(ui.statuses.at(-1) ?? "", MARKER);
+});
+
+test("the footer marker stays after /send", async () => {
+	markerWallet(144);
+	const handlers = new Map<string, Handler>();
+	const commands = new Map<string, (args: string, ctx: any) => Promise<void>>();
+	extension({
+		on: (name: string, handler: Handler) => handlers.set(name, handler),
+		registerProvider: () => {},
+		registerCommand: (name: string, cmd: any) => commands.set(name, cmd.handler),
+	} as any);
+	const ui = fakeUi();
+	await handlers.get("session_start")?.({}, ui.ctx);
+	await settle();
+	assert.match(ui.statuses.at(-1) ?? "", MARKER);
+
+	// The payment itself is not under test: stand in for the wallet's send.
+	const wallet = (globalThis as any)[WALLET_KEY];
+	wallet.sendInvoice = async () => ({ amountPaidSat: 100, preimageHex: "ab".repeat(32) });
+	const invoice = `lnbc100u1${"q".repeat(60)}`;
+	await commands.get("send")?.(invoice, ui.ctx);
+	assert.match(ui.statuses.at(-1) ?? "", MARKER);
+});
+
+// sessionWithCommands starts a session on the current fake wallet and returns
+// its footer statuses and its slash command handlers.
+async function sessionWithCommands() {
+	const handlers = new Map<string, Handler>();
+	const commands = new Map<string, (args: string, ctx: any) => Promise<void>>();
+	extension({
+		on: (name: string, handler: Handler) => handlers.set(name, handler),
+		registerProvider: () => {},
+		registerCommand: (name: string, cmd: any) => commands.set(name, cmd.handler),
+	} as any);
+	const ui = fakeUi();
+	await handlers.get("session_start")?.({}, ui.ctx);
+	await settle();
+	return { ui, commands };
+}
+
+test("a failed /wallet expiry read keeps the marker, and the next poll keeps showing it", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	const state = markerWallet(144);
+	const { ui, commands } = await sessionWithCommands();
+	assert.match(ui.statuses.at(-1) ?? "", MARKER);
+
+	state.list = "fail";
+	await commands.get("wallet")?.("", ui.ctx);
+	assert.match(ui.statuses.at(-1) ?? "", MARKER);
+
+	// The poll finds the same marker as before.
+	state.list = "ok";
+	t.mock.timers.tick(EXPIRY_MARKER_POLL_MS);
+	await settle();
+	assert.match(ui.statuses.at(-1) ?? "", MARKER);
+});
+
+test("a /wallet read after a refresh clears the marker for /send too", async () => {
+	const state = markerWallet(144);
+	const { ui, commands } = await sessionWithCommands();
+	assert.match(ui.statuses.at(-1) ?? "", MARKER);
+
+	// The wallet refreshed the batch: the expiry is far off now.
+	state.blocksLeft = 4_000;
+	await commands.get("wallet")?.("", ui.ctx);
+	assert.doesNotMatch(ui.statuses.at(-1) ?? "", /expires/);
+
+	const wallet = (globalThis as any)[WALLET_KEY];
+	wallet.sendInvoice = async () => ({ amountPaidSat: 100, preimageHex: "ab".repeat(32) });
+	await commands.get("send")?.(`lnbc100u1${"q".repeat(60)}`, ui.ctx);
+	assert.equal(ui.statuses.at(-1), "⚡ 1,000 sat");
+});
+
+test("the footer keeps /send's balance when the marker clears later", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	const state = markerWallet(144);
+	const { ui, commands } = await sessionWithCommands();
+	assert.match(ui.statuses.at(-1) ?? "", MARKER);
+
+	// Send everything: the wallet holds no VTXOs after it.
+	const wallet = (globalThis as any)[WALLET_KEY];
+	wallet.sendInvoice = async () => {
+		state.balanceSat = 0;
+		return { amountPaidSat: 1_000, preimageHex: "ab".repeat(32) };
+	};
+	await commands.get("send")?.(`lnbc10u1${"q".repeat(60)}`, ui.ctx);
+	assert.match(ui.statuses.at(-1) ?? "", /^⚡ 0 sat · expires/);
+
+	t.mock.timers.tick(EXPIRY_MARKER_POLL_MS);
+	await settle();
+	assert.equal(ui.statuses.at(-1), "⚡ 0 sat");
+});
+
+test("the footer keeps /wallet's balance when the marker clears later", async (t) => {
+	t.mock.timers.enable({ apis: ["setInterval"] });
+	const state = markerWallet(144);
+	const { ui, commands } = await sessionWithCommands();
+	assert.match(ui.statuses.at(-1) ?? "", MARKER);
+
+	state.balanceSat = 400;
+	await commands.get("wallet")?.("", ui.ctx);
+	assert.match(ui.statuses.at(-1) ?? "", /^⚡ 400 sat · expires/);
+
+	// The wallet refreshed the batch: the expiry is far off now.
+	state.blocksLeft = 4_000;
+	t.mock.timers.tick(EXPIRY_MARKER_POLL_MS);
+	await settle();
+	assert.equal(ui.statuses.at(-1), "⚡ 400 sat");
 });

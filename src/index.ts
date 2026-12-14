@@ -11,14 +11,14 @@ import {
 } from "./bundle.ts";
 import { CatalogCache, type CatalogModel, fetchCatalog, toProviderModels } from "./catalog.ts";
 import { registerReceiptCommands, registerWalletCommands } from "./commands.ts";
-import { noticeExpiry } from "./expiry.ts";
-import { refreshWhileEmpty } from "./footer.ts";
+import { EXPIRY_MARKER_POLL_MS, noticeExpiry, readExpiry } from "./expiry.ts";
+import { Footer, refreshWhileEmpty } from "./footer.ts";
 import { formatSat } from "./format.ts";
 import { MockInvoicePayer, WalletInvoicePayer } from "./payer.ts";
 import { buildBudgetPolicy } from "./policy.ts";
 import { makeStreamSimple, wireModelId } from "./provider.ts";
 import { dataDir, FileCredentialStore, FileReceiptLog, FileTokenStore } from "./store.ts";
-import { formatFooter, type Pending, SpotRate } from "./usd.ts";
+import { SpotRate } from "./usd.ts";
 import { sharedWalletService } from "./wallet.ts";
 
 // PROVIDER_ID is the model provider this extension registers. Users select it
@@ -132,11 +132,22 @@ export default function (pi: ExtensionAPI): void {
 	// The footer also shows the balance's dollar value. The rate is fetched in
 	// the background and cached, so it never delays startup or a payment; the
 	// footer redraws with the last balance when a rate first arrives.
-	let lastBalance: number | undefined;
-	let pending: Pending = { outSat: 0, inSat: 0 };
-	const drawBalance = (sat: number): void => {
-		lastBalance = sat;
-		ui?.setStatus("pi-402", formatFooter(sat, spot.rate(), pending, bundleBar()));
+	//
+	// Footer holds the balance, the pending amounts and the expiry marker,
+	// and is the one place the footer is drawn, here and in /wallet and /send.
+	const footer = new Footer(
+		() => ui,
+		() => spot.rate(),
+		() => bundleBar(),
+	);
+
+	// The footer also marks funds near their batch expiry, under the same
+	// rule as the session-start notice. The marker is redrawn whenever a read
+	// changes it. It is read each time the footer reads the balance, and on a
+	// timer, so a refresh clears it.
+	let markerTimer: NodeJS.Timeout | undefined;
+	const refreshMarker = async (): Promise<void> => {
+		await footer.marker.update(() => readExpiry(() => wallet.vtxoExpiry()));
 	};
 
 	// The bundle bar is drawn from the tracker's last estimate. Colors come
@@ -178,17 +189,13 @@ export default function (pi: ExtensionAPI): void {
 			inputUsdPerMtok: state.inputUsdPerMtok,
 			outputUsdPerMtok: state.outputUsdPerMtok,
 		};
-		if (lastBalance !== undefined) {
-			drawBalance(lastBalance);
-		}
+		footer.draw();
 	};
 
 	// redrawLive repaints the footer while a response streams, at most about
 	// four times a second. A failed draw is swallowed by the throttle.
 	const redrawLive = throttle(() => {
-		if (lastBalance !== undefined) {
-			drawBalance(lastBalance);
-		}
+		footer.draw();
 	});
 
 	// settle persists a response's debit, then drops its projection and
@@ -212,17 +219,16 @@ export default function (pi: ExtensionAPI): void {
 		void tracker.debit(model, promptTokens, completionTokens, cachedTokens).then(done, done);
 	};
 
-	// readBalance reads the spendable balance and remembers what is pending,
-	// so a draw shows the in-flight amounts beside it.
+	// readBalance reads the wallet's status, draws it with the in-flight
+	// amounts beside the balance, and returns the spendable balance.
 	const readBalance = async (): Promise<number> => {
+		const read = footer.beginRead();
 		const status = await wallet.status();
-		pending = { outSat: status.outgoingSat, inSat: status.arrivingSat };
+		footer.show(status, read);
 		return status.spendableSat;
 	};
 	const spot = new SpotRate(fetch, () => {
-		if (lastBalance !== undefined) {
-			drawBalance(lastBalance);
-		}
+		footer.draw();
 	});
 	const showBalance = async (paidSat?: number): Promise<number | undefined> => {
 		const target = ui;
@@ -232,7 +238,7 @@ export default function (pi: ExtensionAPI): void {
 
 		try {
 			const balance = await readBalance();
-			drawBalance(balance);
+			void refreshMarker();
 			if (paidSat !== undefined) {
 				target.notify(`pi-402 paid ${formatSat(paidSat)} sat (${formatSat(balance)} sat left)`, "info");
 			}
@@ -340,16 +346,26 @@ export default function (pi: ExtensionAPI): void {
 			// zero here may be a read that beat the sync. Keep refreshing the
 			// footer for a bounded time rather than leave it stale until the
 			// first payment. This runs detached so startup is not delayed.
+			// readBalance draws each read itself.
 			//
 			// The expiry check can beat the sync the same way, as during a
 			// seed restore, and find no VTXOs. If it did, check once more
 			// when the refresh ends: after the first sync, or once it gives
 			// up on an empty wallet.
 			if (!balance) {
-				void Promise.all([firstCheck, refreshWhileEmpty(readBalance, drawBalance)])
-					.then(([found]) => (found ? undefined : checkExpiry()))
+				void Promise.all([firstCheck, refreshWhileEmpty(readBalance, () => {})])
+					.then(([found]) => {
+						void refreshMarker();
+						return found ? undefined : checkExpiry();
+					})
 					.catch(() => {});
 			}
+
+			// Read the footer marker again on a light timer while the
+			// session lasts. It never keeps the process alive.
+			clearInterval(markerTimer);
+			markerTimer = setInterval(() => void refreshMarker(), EXPIRY_MARKER_POLL_MS);
+			markerTimer.unref();
 		});
 
 		pi.on("model_select", async (event) => {
@@ -365,6 +381,7 @@ export default function (pi: ExtensionAPI): void {
 		// the session (reload, new, resume, fork) and keeps running, and the
 		// next session needs the wallet the SQLite bridge belongs to.
 		pi.on("session_shutdown", async (event) => {
+			clearInterval(markerTimer);
 			if (event.reason === "quit") {
 				await wallet.stop();
 			}
@@ -436,7 +453,7 @@ export default function (pi: ExtensionAPI): void {
 		}),
 	});
 
-	registerWalletCommands(pi, wallet);
+	registerWalletCommands(pi, wallet, footer);
 	if (receiptLog) {
 		registerReceiptCommands(pi, receiptLog);
 	}

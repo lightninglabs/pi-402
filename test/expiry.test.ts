@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
 	EXPIRY_NOTICE_HORIZON_BLOCKS,
+	ExpiryMarker,
 	type ExpirySnapshot,
 	expiryHint,
 	formatExpiryLines,
+	formatExpiryMarker,
 	formatExpiryNotice,
+	readExpiry,
 	summarizeExpiry,
 } from "../src/expiry.ts";
 
@@ -215,4 +218,77 @@ test("formatExpiryLines covers an open, unknown and absent window", () => {
 	assert.ok(none);
 	assert.equal(formatExpiryLines(none, NOW).length, 1);
 	assert.match(expiryHint(none), /no free-refresh window/);
+});
+
+test("formatExpiryMarker names the earliest batch's rough date only when the notice applies", () => {
+	const near = summarizeExpiry(snapshot(10_000, 144, 10_000 + EXPIRY_NOTICE_HORIZON_BLOCKS));
+	assert.equal(formatExpiryMarker(near, NOW), "expires ~Dec 14");
+
+	const far = summarizeExpiry(snapshot(10_000, 144, 10_000 + EXPIRY_NOTICE_HORIZON_BLOCKS + 1));
+	assert.equal(formatExpiryMarker(far, NOW), undefined);
+	assert.equal(formatExpiryMarker(undefined, NOW), undefined);
+
+	const past = summarizeExpiry(snapshot(10_000, 144, 9_000));
+	assert.equal(formatExpiryMarker(past, NOW), "expires ~Dec 11");
+});
+
+test("readExpiry tells a failed or stalled read from a wallet with nothing expiring", async () => {
+	assert.deepEqual(await readExpiry(async () => snapshot(10_000, 144)), { summary: undefined });
+	const read = await readExpiry(async () => snapshot(10_000, 144, 10_100));
+	assert.equal(read?.summary?.expiryHeight, 10_100);
+
+	assert.equal(
+		await readExpiry(async () => {
+			throw new Error("wallet actor not initialized");
+		}),
+		undefined,
+	);
+	assert.equal(
+		await readExpiry(() => {
+			throw new Error("thrown before a promise");
+		}),
+		undefined,
+	);
+	assert.equal(await readExpiry(async () => null as any), undefined);
+	assert.equal(await readExpiry(() => new Promise(() => {}), 20), undefined);
+});
+
+test("ExpiryMarker changes only on a finished read that no later read overtook", async () => {
+	let changes = 0;
+	const marker = new ExpiryMarker(() => changes++);
+	const near = { summary: summarizeExpiry(snapshot(10_000, 144, 10_100)) };
+	const far = { summary: summarizeExpiry(snapshot(10_000, 144, 20_000)) };
+
+	await marker.update(async () => near);
+	assert.match(marker.current() ?? "", /^expires ~/);
+	assert.equal(changes, 1);
+
+	// A failed read and a read that throws change nothing.
+	await marker.update(async () => undefined);
+	await marker.update(async () => {
+		throw new Error("gone");
+	});
+	assert.match(marker.current() ?? "", /^expires ~/);
+
+	// The same marker again does not redraw.
+	await marker.update(async () => near);
+	assert.equal(changes, 1);
+
+	// A slow read that a later one overtook is dropped.
+	let finishSlow: (read: { summary: undefined }) => void = () => {};
+	const slow = marker.update(
+		() =>
+			new Promise((resolve) => {
+				finishSlow = resolve;
+			}),
+	);
+	await marker.update(async () => near);
+	finishSlow(far);
+	await slow;
+	assert.match(marker.current() ?? "", /^expires ~/);
+
+	// A finished read with nothing near clears it.
+	await marker.update(async () => far);
+	assert.equal(marker.current(), undefined);
+	assert.equal(changes, 2);
 });

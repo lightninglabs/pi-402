@@ -31,8 +31,10 @@ model provider backed by an embedded Wavelength wallet.
   `/wallet` also shows when the earliest batch expires.
 - `expiry.ts`: reads `WalletService.vtxoExpiry()` (getInfo plus the list
   verb's vtxos view) into the earliest batch expiry, and decides when the
-  session-start notice shows: inside the operator's free-refresh window or
-  within `EXPIRY_NOTICE_HORIZON_BLOCKS`, whichever comes first.
+  session-start notice and the footer marker show: inside the operator's
+  free-refresh window or within `EXPIRY_NOTICE_HORIZON_BLOCKS`, whichever
+  comes first. The marker is read again with each footer balance read and
+  every `EXPIRY_MARKER_POLL_MS`; only a finished read sets or clears it.
 
 ## Invariants
 

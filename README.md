@@ -162,8 +162,9 @@ earlier than the operator's free-refresh window for that batch opens. Check
 `/wallet` for the date to open Pi by: its `refresh` line says from about when
 the wallet can refresh. Open Pi from about then and keep it open until
 `/wallet` shows a later expiry. Pi also says so when it starts, once a batch is
-inside the window or close to its expiry. Keep the balance to what you plan to
-spend soon.
+inside the window or close to its expiry, and the footer then shows
+`expires ~<date>` beside the balance until the refresh is done. Keep the
+balance to what you plan to spend soon.
 
 Two overrides exist. `PI402_WASM_DIR` points at a different WASM bundle than the
 bundled one, for example a fresh build from Wavelength. `PI402_WALLETD_GATEWAY`

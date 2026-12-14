@@ -179,6 +179,99 @@ export function expiryHint(summary: ExpirySummary): string {
 	}
 }
 
+// formatExpiryMarker is the footer's short expiry marker, with the rough date
+// of the earliest batch expiry, for a summary that calls for the notice. It
+// is undefined otherwise, which clears the marker.
+export function formatExpiryMarker(summary: ExpirySummary | undefined, now = new Date()): string | undefined {
+	if (!summary?.notice) {
+		return undefined;
+	}
+	const at = new Date(now.getTime() + Math.max(0, summary.blocksLeft) * BLOCK_MINUTES * 60_000);
+	const day = at.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+	return `expires ~${day}`;
+}
+
+// EXPIRY_MARKER_POLL_MS is how often the footer marker is read again while
+// Pi runs, besides each time the footer reads the balance. A block comes
+// about every ten minutes, so a refresh shows within one or two polls.
+export const EXPIRY_MARKER_POLL_MS = 10 * 60_000;
+
+// EXPIRY_READ_TIMEOUT_MS bounds each expiry read for /wallet and the footer
+// marker, which answer without it rather than wait.
+export const EXPIRY_READ_TIMEOUT_MS = 3_000;
+
+// ExpiryRead is a finished expiry read: the summary, or undefined when the
+// wallet lists no VTXO with an expiry.
+export interface ExpiryRead {
+	summary: ExpirySummary | undefined;
+}
+
+// readExpiry reads and summarizes the wallet's expiry. It resolves undefined
+// when the read fails or takes longer than timeoutMs, so a caller can tell a
+// failed read, which says nothing, from a wallet with nothing expiring. It
+// never throws.
+export async function readExpiry(
+	read: () => Promise<ExpirySnapshot>,
+	timeoutMs = EXPIRY_READ_TIMEOUT_MS,
+): Promise<ExpiryRead | undefined> {
+	let timer: NodeJS.Timeout | undefined;
+	const timeout = new Promise<undefined>((resolve) => {
+		timer = setTimeout(() => resolve(undefined), timeoutMs);
+	});
+	try {
+		const done = Promise.resolve()
+			.then(read)
+			.then((snapshot): ExpiryRead => ({ summary: summarizeExpiry(snapshot) }))
+			.catch((err) => {
+				logDebug("skipped an expiry read", err);
+				return undefined;
+			});
+		return await Promise.race([done, timeout]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+// ExpiryMarker is the footer's expiry marker, shared by every reader: the
+// poller, /wallet and /send. Only a finished read sets or clears it, so a read
+// that fails or stalls leaves it as it was. Reads are numbered, and a read
+// that a later one has started after changes nothing when it finishes.
+// onChange runs whenever the marker changes, to redraw the footer.
+export class ExpiryMarker {
+	private value: string | undefined;
+	private reads = 0;
+	private readonly onChange: () => void;
+
+	constructor(onChange: () => void = () => {}) {
+		this.onChange = onChange;
+	}
+
+	// current is the marker as last set, undefined for none.
+	current(): string | undefined {
+		return this.value;
+	}
+
+	// update runs one expiry read, records what it found, and resolves the
+	// read for the caller's own use. It never throws.
+	async update(read: () => Promise<ExpiryRead | undefined>): Promise<ExpiryRead | undefined> {
+		const n = ++this.reads;
+		const result = await read().catch(() => undefined);
+		if (result === undefined || n !== this.reads) {
+			return result;
+		}
+		const marker = formatExpiryMarker(result.summary);
+		if (marker !== this.value) {
+			this.value = marker;
+			try {
+				this.onChange();
+			} catch {
+				// A stale session's footer is not worth failing over.
+			}
+		}
+		return result;
+	}
+}
+
 // noticeExpiry shows the session-start notice when the wallet's earliest
 // batch expiry calls for it, and resolves true when the wallet listed VTXOs
 // with an expiry to check. It is a convenience: it never throws, and a read

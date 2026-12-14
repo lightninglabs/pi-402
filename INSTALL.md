@@ -191,8 +191,9 @@ earliest batch's expiry height and a rough date, and its `refresh` line says
 from about when the wallet can refresh it. Open Pi from about then and keep it
 open until `/wallet` shows a later expiry: the `expires` line moves to a later
 block once the refresh is done. When Pi starts, it warns once a batch is
-inside the window or close to its expiry. Keep the balance to what you plan to
-spend soon.
+inside the window or close to its expiry. While that holds, the footer shows
+`expires ~<date>` beside the balance, and it clears once a refresh moves the
+expiry. Keep the balance to what you plan to spend soon.
 
 ## Configure and use
 
