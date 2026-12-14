@@ -1,22 +1,34 @@
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { EXPIRY_READ_TIMEOUT_MS, type ExpirySummary, expiryHint, formatExpiryLines, readExpiry } from "./expiry.ts";
+import type { Footer } from "./footer.ts";
 import { formatSat } from "./format.ts";
 import { type FileReceiptLog, receiptPaidSat } from "./store.ts";
-import { formatFooter } from "./usd.ts";
 import { SendDeclinedError, type WalletService, type WalletStatus } from "./wallet.ts";
 
 // registerWalletCommands wires the /wallet, /deposit, /fund, /send and /balance
 // slash commands. They surface the wallet's funding state to the user, out of band
 // from the inference path — the agent core never sees a boarding address.
-export function registerWalletCommands(pi: ExtensionAPI, wallet: WalletService): void {
+//
+// expiryTimeoutMs bounds the wait for the expiry lines on /wallet.
+// footer is the session's footer: /wallet and /send draw the balance they
+// read through it, and /wallet's expiry read updates its marker.
+export function registerWalletCommands(
+	pi: ExtensionAPI,
+	wallet: WalletService,
+	footer: Footer,
+	expiryTimeoutMs = EXPIRY_READ_TIMEOUT_MS,
+): void {
 	pi.registerCommand("wallet", {
 		description: "Show the pi-402 wallet: network, spendable, arriving and outgoing sats",
 		handler: async (_args: string, ctx: ExtensionCommandContext) => {
+			// Draw the balance before the expiry read, which can take a
+			// while: a payment in that time draws a newer one.
+			const read = footer.beginRead();
 			const status = await wallet.status();
-			ctx.ui.setStatus(
-				"pi-402",
-				formatFooter(status.spendableSat, undefined, { outSat: status.outgoingSat, inSat: status.arrivingSat }),
-			);
-			ctx.ui.notify(formatWalletStatus(status), "info");
+			footer.show(status, read);
+			const expiry = (await footer.marker.update(() => readExpiry(() => wallet.vtxoExpiry(), expiryTimeoutMs)))
+				?.summary;
+			ctx.ui.notify(formatWalletStatus(status, expiry), "info");
 		},
 	});
 
@@ -63,10 +75,11 @@ export function registerWalletCommands(pi: ExtensionAPI, wallet: WalletService):
 				const result = await wallet.sendInvoice(invoice, (outflowSat) =>
 					ctx.ui.confirm("Send payment?", `Pay ${outflowSat} sat (including fees) from your pi-402 wallet?`),
 				);
-				const balance = await wallet.confirmedBalanceSat();
-				ctx.ui.setStatus("pi-402", `⚡ ${balance} sat`);
+				const read = footer.beginRead();
+				const status = await wallet.status();
+				footer.show(status, read);
 				ctx.ui.notify(
-					`Sent ${result.amountPaidSat} sat (${balance} sat left). Preimage: ${result.preimageHex.slice(0, 16)}…`,
+					`Sent ${result.amountPaidSat} sat (${status.spendableSat} sat left). Preimage: ${result.preimageHex.slice(0, 16)}…`,
 					"info",
 				);
 			} catch (err) {
@@ -89,8 +102,10 @@ export function registerWalletCommands(pi: ExtensionAPI, wallet: WalletService):
 }
 
 // formatWalletStatus renders the /wallet report, ending with a next step when
-// the wallet is syncing, empty, or has a deposit arriving.
-export function formatWalletStatus(status: WalletStatus): string {
+// the wallet is syncing, empty, or has a deposit arriving. With an expiry
+// summary it also shows when the earliest batch expires and when the wallet
+// can refresh it, and asks for Pi to stay open when that is close.
+export function formatWalletStatus(status: WalletStatus, expiry?: ExpirySummary, now = new Date()): string {
 	const network = status.network ? ` (${status.network})` : "";
 	const lines = [`pi-402 wallet${network}`, `  spendable  ${formatSat(status.spendableSat)} sat`];
 	if (status.arrivingSat > 0) {
@@ -101,6 +116,9 @@ export function formatWalletStatus(status: WalletStatus): string {
 	}
 	if (status.creditSat > 0) {
 		lines.push(`  credit     ${formatSat(status.creditSat)} sat`);
+	}
+	if (expiry) {
+		lines.push(...formatExpiryLines(expiry, now));
 	}
 
 	// A wallet that is not ready can read zero for money it has.
@@ -116,6 +134,9 @@ export function formatWalletStatus(status: WalletStatus): string {
 			"",
 			"The wallet is empty. Run /fund <sats> to pay in over Lightning (seconds), or /deposit for an on-chain address (a confirmation plus an Ark round).",
 		);
+	}
+	if (expiry?.notice) {
+		lines.push("", expiryHint(expiry));
 	}
 	return lines.join("\n");
 }

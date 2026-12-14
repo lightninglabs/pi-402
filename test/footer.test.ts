@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { refreshWhileEmpty } from "../src/footer.ts";
+import { Footer, refreshWhileEmpty } from "../src/footer.ts";
 
 // The refresh timers are unref'd so they never hold Pi open, which would
 // let the test runner's loop drain mid-test. A ref'd interval stands in for
@@ -56,4 +56,20 @@ test("refreshWhileEmpty survives a failed read", async () => {
 		5,
 	);
 	assert.deepEqual(shown, [5_000]);
+});
+
+test("Footer ignores a status from a read older than the one it shows", () => {
+	const statuses: string[] = [];
+	const footer = new Footer(() => ({ setStatus: (_key: string, text: string) => statuses.push(text) }) as any);
+	const status = (spendableSat: number) => ({ spendableSat, outgoingSat: 0, arrivingSat: 0 });
+
+	// The older read started first but finished last.
+	const older = footer.beginRead();
+	const newer = footer.beginRead();
+	footer.show(status(600), newer);
+	footer.show(status(1_000), older);
+	assert.deepEqual(statuses, ["⚡ 600 sat"]);
+
+	footer.show(status(400), footer.beginRead());
+	assert.deepEqual(statuses, ["⚡ 600 sat", "⚡ 400 sat"]);
 });

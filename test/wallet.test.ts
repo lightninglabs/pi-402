@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai";
+import { parseTip, parseVtxoList, summarizeExpiry } from "../src/expiry.ts";
 import {
 	assertCanAfford,
 	assertSeedIsSafeToGenerate,
@@ -1208,5 +1209,194 @@ test("payInvoice stops when the outflow check refuses the quoted total", async (
 			stub.calls.map((c) => c.method),
 			["prepareSend"],
 		);
+	});
+});
+
+// A getInfo and a vtxos view as waved's HTTP/JSON gateway sends them in
+// v0.2.2-rc1: proto names, every field present, int64 amounts as strings.
+const gatewayInfo = {
+	version: "0.2.2-rc1",
+	commit: "ea8b899f",
+	network: "signet",
+	lnd_identity_pubkey: "",
+	block_height: 250_000,
+	server_connected: true,
+	lnd_alias: "",
+	wallet_type: "embedded",
+	wallet_state: "WALLET_STATE_READY",
+	identity_pubkey: "02aa",
+	server_info: { min_vtxo_amount_sat: "330", max_user_balance: "0", free_refresh_window_blocks: 144 },
+};
+const gatewayVtxos = {
+	vtxos: {
+		vtxos: [
+			{
+				outpoint: "aa:0",
+				amount_sat: "5000",
+				status: "live",
+				batch_expiry: 250_400,
+				relative_expiry: 144,
+				commitment_txid: "aa",
+			},
+			{
+				outpoint: "bb:1",
+				amount_sat: "700",
+				status: "pending_forfeit",
+				batch_expiry: 251_000,
+				relative_expiry: 144,
+				commitment_txid: "bb",
+			},
+		],
+		total: 2,
+	},
+};
+
+test("vtxoExpiry reads the gateway's getInfo and vtxos view", async () => {
+	const calls: { path: string; body: unknown }[] = [];
+	const original = globalThis.fetch;
+	globalThis.fetch = (async (url: string, init?: RequestInit) => {
+		const path = new URL(url).pathname;
+		calls.push({ path, body: JSON.parse(String(init?.body)) });
+		const body = path === "/v1/daemon/get-info" ? gatewayInfo : path === "/v1/wallet/list" ? gatewayVtxos : {};
+		return new Response(JSON.stringify(body), { status: 200 });
+	}) as typeof fetch;
+	try {
+		const wallet = new WalletService();
+		(wallet as any).gateway = "http://localhost:10031";
+		assert.deepEqual(await wallet.vtxoExpiry(), {
+			tipHeight: 250_000,
+			freeWindowBlocks: 144,
+			vtxos: [
+				{ amountSat: 5_000, batchExpiry: 250_400, status: "live" },
+				{ amountSat: 700, batchExpiry: 251_000, status: "pending_forfeit" },
+			],
+		});
+		assert.deepEqual(calls, [
+			{ path: "/v1/daemon/get-info", body: {} },
+			{ path: "/v1/wallet/list", body: { view: "LIST_VIEW_VTXOS", limit: 1_000, offset: 0 } },
+		]);
+	} finally {
+		globalThis.fetch = original;
+	}
+});
+
+// listingWallet is a wallet on the WASM bridge whose list verb slices the
+// given inventory by offset and limit, as the daemon does, after running
+// between() from the second list call on. Each VTXO is marshalled with the
+// Go struct's own field names.
+function listingWallet(
+	inventory: { outpoint: string; amountSat: number; batchExpiry: number }[],
+	between: () => void = () => {},
+) {
+	const requests: { verb: string; req: unknown }[] = [];
+	const wallet = new WalletService();
+	let lists = 0;
+	(wallet as any).call = async (verb: string, req?: any) => {
+		requests.push({ verb, req });
+		if (verb === "getInfo") {
+			return {
+				Version: "0.2.2-rc1",
+				Network: "signet",
+				BlockHeight: 10_000,
+				ServerConnected: true,
+				ServerInfo: { FreeRefreshWindowBlocks: 144 },
+			};
+		}
+		if (verb === "list") {
+			if (lists++ > 0) {
+				between();
+			}
+			const rows = inventory.slice(req.Offset, req.Offset + req.Limit).map((v) => ({
+				Outpoint: v.outpoint,
+				AmountSat: v.amountSat,
+				Status: "live",
+				BatchExpiry: v.batchExpiry,
+				RelativeExpiry: 144,
+				CommitmentTxid: "cc",
+			}));
+			return { View: "vtxos", Activity: null, VTXOs: { VTXOs: rows, Total: inventory.length }, Onchain: null };
+		}
+		throw new Error(`unexpected call to ${verb}`);
+	};
+	return { wallet, requests };
+}
+
+// inventoryOf builds n VTXOs of 1,000 sat, newest first, with later expiries
+// for newer ones.
+function inventoryOf(n: number) {
+	return Array.from({ length: n }, (_, i) => ({ outpoint: `${i}:0`, amountSat: 1_000, batchExpiry: 20_000 - i }));
+}
+
+test("vtxoExpiry reads the WASM bridge's getInfo and the whole vtxos view in one call", async () => {
+	const { wallet, requests } = listingWallet(inventoryOf(120));
+	const snapshot = await wallet.vtxoExpiry();
+	assert.equal(snapshot.tipHeight, 10_000);
+	assert.equal(snapshot.freeWindowBlocks, 144);
+	assert.equal(snapshot.vtxos.length, 120);
+	assert.deepEqual(snapshot.vtxos[119], { amountSat: 1_000, batchExpiry: 19_881, status: "live" });
+	assert.deepEqual(requests, [
+		{ verb: "getInfo", req: undefined },
+		{ verb: "list", req: { View: "vtxos", Limit: 1_000, Offset: 0 } },
+	]);
+});
+
+test("vtxoExpiry neither counts a VTXO twice nor misses one when the inventory changes", async () => {
+	// A VTXO that arrives or leaves after the first list call shifts an
+	// offset-sliced list by one. With one call it cannot.
+	const arriving = inventoryOf(101);
+	arriving[99] = { outpoint: "late:0", amountSat: 5_000, batchExpiry: 10_100 };
+	const added = listingWallet(arriving, () =>
+		arriving.unshift({ outpoint: "new:0", amountSat: 1, batchExpiry: 30_000 }),
+	);
+	const once = summarizeExpiry(await added.wallet.vtxoExpiry());
+	assert.equal(once?.expirySat, 5_000);
+
+	const leaving = inventoryOf(101);
+	leaving[100] = { outpoint: "first:0", amountSat: 9_000, batchExpiry: 10_100 };
+	const removed = listingWallet(leaving, () => leaving.shift());
+	const found = summarizeExpiry(await removed.wallet.vtxoExpiry());
+	assert.equal(found?.expiryHeight, 10_100);
+	assert.equal(found?.notice, true);
+});
+
+test("vtxoExpiry refuses a list shorter than the inventory", async () => {
+	// The oldest VTXOs, the ones most likely to expire first, sit past the
+	// daemon's page cap.
+	const inventory = inventoryOf(1_001);
+	inventory[1_000] = { outpoint: "oldest:0", amountSat: 9_000, batchExpiry: 10_050 };
+	await assert.rejects(() => listingWallet(inventory).wallet.vtxoExpiry(), /listed 1000 of its 1001 VTXOs/);
+
+	// A stale total over an empty list is incomplete too.
+	const { wallet } = listingWallet([]);
+	(wallet as any).call = async (verb: string) =>
+		verb === "getInfo" ? { BlockHeight: 10_000 } : { VTXOs: { VTXOs: [], Total: 3 } };
+	await assert.rejects(() => wallet.vtxoExpiry(), /listed 0 of its 3 VTXOs/);
+});
+
+test("parseTip tells a window not learned yet from an operator that advertises none", () => {
+	assert.deepEqual(parseTip({ BlockHeight: 10, ServerInfo: null }), { tipHeight: 10, freeWindowBlocks: undefined });
+	assert.deepEqual(parseTip({ block_height: 10, server_info: null }), { tipHeight: 10, freeWindowBlocks: undefined });
+	assert.deepEqual(parseTip({ block_height: 10 }), { tipHeight: 10, freeWindowBlocks: undefined });
+	assert.deepEqual(parseTip({ BlockHeight: 10, ServerInfo: { FreeRefreshWindowBlocks: 0 } }), {
+		tipHeight: 10,
+		freeWindowBlocks: 0,
+	});
+	assert.deepEqual(parseTip({ block_height: 10, server_info: { free_refresh_window_blocks: 0 } }), {
+		tipHeight: 10,
+		freeWindowBlocks: 0,
+	});
+	assert.throws(() => parseTip({ BlockHeight: 0 }), /no chain height/);
+	assert.throws(() => parseTip({}), /no chain height/);
+});
+
+test("parseVtxoList refuses a response without a vtxos view, and keeps a repeated outpoint once", () => {
+	assert.throws(() => parseVtxoList({ View: "vtxos", VTXOs: null }), /no vtxos view/);
+	assert.throws(() => parseVtxoList({ vtxos: { vtxos: "x" } }), /unreadable vtxos view/);
+	assert.deepEqual(parseVtxoList({ VTXOs: { VTXOs: null, Total: 0 } }), { vtxos: [], total: 0 });
+
+	const row = { Outpoint: "aa:0", AmountSat: 1_000, BatchExpiry: 500, Status: "live" };
+	assert.deepEqual(parseVtxoList({ VTXOs: { VTXOs: [row, row], Total: 1 } }), {
+		vtxos: [{ amountSat: 1_000, batchExpiry: 500, status: "live" }],
+		total: 1,
 	});
 });

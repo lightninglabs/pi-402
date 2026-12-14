@@ -35,8 +35,15 @@ export interface Pending {
 // formatFooter is the footer line: the spendable sat balance, with the dollar
 // value in parentheses when a rate is known and without it otherwise. Pending
 // amounts follow it, each only when non-zero, and the dollar value stays on the
-// spendable number alone. The bundle bar, when there is one, comes last.
-export function formatFooter(sat: number, btcUsd?: number, pending?: Pending, bundleBar?: string): string {
+// spendable number alone. The expiry marker, when there is one, comes next,
+// and the bundle bar, when there is one, comes last.
+export function formatFooter(
+	sat: number,
+	btcUsd?: number,
+	pending?: Pending,
+	bundleBar?: string,
+	expiryMarker?: string,
+): string {
 	let line = `⚡ ${formatSat(sat)} sat`;
 	if (btcUsd !== undefined) {
 		line += ` (${formatUsd(sat, btcUsd)})`;
@@ -46,6 +53,9 @@ export function formatFooter(sat: number, btcUsd?: number, pending?: Pending, bu
 	}
 	if (pending && pending.inSat > 0) {
 		line += ` · ${formatSat(pending.inSat)} arriving`;
+	}
+	if (expiryMarker) {
+		line += ` · ${expiryMarker}`;
 	}
 	if (bundleBar) {
 		line += ` · ${bundleBar}`;
