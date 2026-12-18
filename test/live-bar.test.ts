@@ -179,13 +179,26 @@ const usage = (p: number, c: number) => ({
 
 type Event = [string, ...unknown[]];
 
+// eventually polls read until it returns expected, and fails with the last
+// value read once timeoutMs passes. Tests wait on what they check rather than
+// a fixed time, which a loaded machine can overrun.
+async function eventually<T>(read: () => T | Promise<T>, expected: T, timeoutMs = 5_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	let actual = await read();
+	while (actual !== expected && Date.now() < deadline) {
+		await new Promise((r) => setTimeout(r, 5));
+		actual = await read();
+	}
+	assert.equal(actual, expected);
+}
+
 // run drives the provider against a scripted server and records the hooks.
 async function run(
 	script: Parameters<typeof sseServer>[0],
-	opts: { status?: number; signal?: AbortSignal } = {},
+	opts: { status?: number; signal?: AbortSignal; events?: Event[] } = {},
 ): Promise<{ events: Event[]; bodies: string[] }> {
 	const { server, port, bodies } = await sseServer(script, opts.status);
-	const events: Event[] = [];
+	const events = opts.events ?? [];
 	const streamSimple = makeStreamSimple({
 		payer: new MockInvoicePayer(),
 		policy: { assertCanPay: async () => {} } as never,
@@ -238,14 +251,20 @@ test("a stream that ends without usage is reported as no-usage", async () => {
 
 test("an aborted stream is reported as no-usage", async () => {
 	const ctl = new AbortController();
-	const { events } = await run(
+	const events: Event[] = [];
+	await run(
 		async (write) => {
 			write(delta({ content: "hello" }));
-			await new Promise((r) => setTimeout(r, 50));
-			ctl.abort();
+			// Abort only once the client has read the delta, so the request
+			// was accepted. Abort on a timeout too, so the stream still ends.
+			try {
+				await eventually(() => events.some((e) => e[0] === "progress" && (e[3] as number) > 0), true);
+			} finally {
+				ctl.abort();
+			}
 			await new Promise((r) => setTimeout(r, 50));
 		},
-		{ signal: ctl.signal },
+		{ signal: ctl.signal, events },
 	);
 	assert.deepEqual(events.at(-1), ["end", MODEL, "no-usage"]);
 });
@@ -388,10 +407,16 @@ async function bootExtension(port: number) {
 		const file = JSON.parse(await readFile(join(dir, "bundles.json"), "utf8"));
 		return file.bundles[`http://127.0.0.1:${port}|${MODEL}`].remaining as number;
 	};
+	// redraw re-reads the persisted estimate and draws the footer, as a model
+	// switch does.
+	const redraw = async () => {
+		await handlers.get("model_select")?.({ model: { provider: "pi402", id: MODEL } }, {});
+	};
 	return {
 		statuses,
 		drain,
 		persisted,
+		redraw,
 		breakUi: () => {
 			uiBroken = true;
 		},
@@ -425,24 +450,21 @@ test("the footer ticks down between deltas, then lands on the exact usage", asyn
 		assert.equal(bar(ext.statuses), "~100k");
 
 		const done = ext.drain();
-		await sleep(400);
 
 		// Ten thousand completion tokens have streamed.
-		assert.equal(bar(ext.statuses), "~90k");
+		await eventually(() => bar(ext.statuses), "~90k");
 		first.open();
-		await sleep(400);
-		assert.equal(bar(ext.statuses), "~80k");
+		await eventually(() => bar(ext.statuses), "~80k");
 
 		// Nothing is persisted from the projection.
 		assert.equal(await ext.persisted(), 100_000);
 
 		second.open();
 		await done;
-		await sleep(50);
 
 		// The exact debit replaces the projection: 30 + 5000 tokens.
-		assert.equal(bar(ext.statuses), "~95k");
-		assert.equal(await ext.persisted(), 100_000 - 5_030);
+		await eventually(() => bar(ext.statuses), "~95k");
+		await eventually(ext.persisted, 100_000 - 5_030);
 	} finally {
 		server.close();
 	}
@@ -456,12 +478,11 @@ test("a stream that ends without usage settles at its estimate and persists it",
 	try {
 		const ext = await bootExtension(port);
 		await ext.drain();
-		await sleep(50);
 
 		// Prompt estimate plus ten thousand completion tokens.
 		const expected = 100_000 - Math.ceil(Buffer.byteLength(bodies[0]) / 4) - 10_000;
-		assert.equal(await ext.persisted(), expected);
-		assert.equal(bar(ext.statuses), "~90k");
+		await eventually(ext.persisted, expected);
+		await eventually(() => bar(ext.statuses), "~90k");
 	} finally {
 		server.close();
 	}
@@ -473,6 +494,8 @@ test("an error response leaves the bundle and the bar untouched", async () => {
 	try {
 		const ext = await bootExtension(port);
 		await ext.drain();
+		// Nothing should change, so there is no event to wait on: give a
+		// wrong debit a moment to land.
 		await sleep(50);
 
 		assert.equal(await ext.persisted(), 100_000);
@@ -494,17 +517,21 @@ test("two concurrent streams are both projected and neither is counted twice", a
 		const ext = await bootExtension(port);
 		const one = ext.drain();
 		const two = ext.drain();
-		await sleep(500);
 
 		// Two streams of ten thousand tokens each.
-		assert.equal(bar(ext.statuses), "~80k");
+		await eventually(() => bar(ext.statuses), "~80k");
 
 		hold.open();
 		await Promise.all([one, two]);
-		await sleep(50);
+		await eventually(ext.persisted, 80_000);
 
-		assert.equal(bar(ext.statuses), "~80k");
-		assert.equal(await ext.persisted(), 80_000);
+		// The bar read ~80k while both streams were projected, so redraw it
+		// from the persisted estimate: a projection left behind would pull it
+		// below ~80k.
+		await eventually(async () => {
+			await ext.redraw();
+			return bar(ext.statuses);
+		}, "~80k");
 	} finally {
 		server.close();
 	}
@@ -520,8 +547,7 @@ test("a UI that throws on every redraw cannot disturb the stream or the debit", 
 		const ext = await bootExtension(port);
 		ext.breakUi();
 		await ext.drain();
-		await sleep(50);
-		assert.equal(await ext.persisted(), 100_000 - 110);
+		await eventually(ext.persisted, 100_000 - 110);
 	} finally {
 		server.close();
 	}
