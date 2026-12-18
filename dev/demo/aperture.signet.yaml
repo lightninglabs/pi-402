@@ -11,7 +11,7 @@ servestatic: false
 autocert: false
 dbbackend: "sqlite"
 sqlite:
-  databasefilename: "aperture.db"  # under the signet state dir
+  dbfile: "aperture.db"  # under the signet state dir
 authenticator:
   network: "signet"
   wavelengthgateway: "http://localhost:10161"
