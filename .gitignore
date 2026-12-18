@@ -6,3 +6,5 @@ dist/
 # The embedded wallet's WASM bundle (about 137 MB). It is staged by
 # scripts/stage-wasm.sh and ships in the npm package, not in git.
 wasm/
+# Left behind only if stage-wasm.sh is killed mid-copy.
+.wasm-staging.*

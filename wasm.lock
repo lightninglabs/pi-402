@@ -1,0 +1,14 @@
+{
+	"repository": "https://github.com/lightninglabs/wavelength",
+	"commit": "ea8b899fe24dce38e4400fbcfcd4dbf8131a003c",
+	"files": {
+		"package.json": "dbf8353f77358bc12169b7bb7301e1978d5b503e002ee927229a8993672818fc",
+		"sqlite-bridge.js": "9295fc39491ea6ee75873625920a4e08f5f3a3e2c046f50cde7912bde6525d1b",
+		"sqlite-node-vfs.js": "b640ab0e4985d7090484d35c5f56384bb667b32a27e7319cc870e9a00972e428",
+		"sqlite-worker.js": "d27fed4002d180eba0d09e25c4de6edad9593d5ec339f7dc7cdf1d51ad4befb3",
+		"sqlite3.js": "ceb7e58031eebac151c5a0374bc8bb82dff6221bac55947662011a7cb485bac9",
+		"sqlite3.wasm": "4dd52fadf5d76e0abee36e07441baa2b53a760d1591d3ba1200eca88e11e82c6",
+		"wasm_exec.js": "0c949f4996f9a89698e4b5c586de32249c3b69b7baadb64d220073cc04acba14",
+		"wavewalletdk.wasm": "3d33fbc5beec1a1ee4cba0bfd7b47b5393999a3f37ddcec894a87debb028cbb9"
+	}
+}

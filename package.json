@@ -16,6 +16,7 @@
 	"files": [
 		"src",
 		"wasm",
+		"wasm.lock",
 		"README.md",
 		"INSTALL.md",
 		"LICENSE"
